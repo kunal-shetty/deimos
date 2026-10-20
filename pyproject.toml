@@ -19,6 +19,7 @@ dependencies = [
     "fastapi>=0.110.0",
     "uvicorn>=0.29.0",
     "typesafe-sdk>=0.7.5,<0.8",
+    "anthropic>=1.15,<2",
 ]
 
 [project.optional-dependencies]

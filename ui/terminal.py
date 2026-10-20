@@ -683,7 +683,7 @@ class TerminalUI:
         print(LOGO)
 
     def print_workdir(self, path: str, model: str | None = None, plan_mode: bool | None = None,
-                      mode: str | None = None):
+                      mode: str | None = None, account: str | None = None):
         """Welcome box: name, how to get started, and the session's context."""
         width = min(_term_width() - 4, 72)
         branch = _git_branch()
@@ -696,6 +696,8 @@ class TerminalUI:
         ]
         if model:
             rows.append(f"  {GREY}model:{RESET}  {model}")
+        rows.append(f"  {GREY}account:{RESET} {account}" if account
+                    else f"  {GREY}account: not signed in (deimos login){RESET}")
         if mode or plan_mode is not None:
             bits = []
             if mode:

@@ -4,7 +4,8 @@ Deimos — Autonomous Coding Agent
 
 Usage:
   deimos [--verbose] [--no-plan] [--mode MODE]     start the agent (same as `deimos assemble`)
-  deimos setup                                     enter or change API keys (~/.deimos/.env)
+  deimos setup                                     choose your LLM provider and enter API keys
+  deimos login | logout | whoami                   your Deimos account (keeps memory across sessions)
   deimos update                                    update to the latest version
   deimos dashboard [--port PORT]                   launch the local web dashboard
 
@@ -19,12 +20,12 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
 
-from config import (PROMPTS_DIR, DEIMOS_USER_ID, PLAN_MODE_DEFAULT, DASHBOARD_HOST, DASHBOARD_PORT,
-                    LLM_MODEL, LLM_API_KEY, CONTEXT_SAFE_LIMIT, ROOT_DIR, SUPABASE_URL, SUPABASE_KEY)
+from config import (PROMPTS_DIR, PLAN_MODE_DEFAULT, DASHBOARD_HOST, DASHBOARD_PORT,
+                    LLM_PROVIDER, LLM_API_KEY, CONTEXT_SAFE_LIMIT, ROOT_DIR, SUPABASE_URL, SUPABASE_KEY)
 from agent.core import Agent
 from agent.permissions import MODES, Permissions
 from settings import load_settings
-from llm.client import LLMClient
+from llm.providers import create_client, get_provider
 from tools.registry import ToolRegistry
 from ui.terminal import TerminalUI
 from memory.manager import MemoryManager
@@ -32,7 +33,7 @@ from memory.null import NullMemory
 from commands import build_registry, AppState
 
 REPO_ZIP = "https://github.com/kunal-shetty/deimos/archive/refs/heads/main.zip"
-SUBCOMMANDS = ("assemble", "dashboard", "update", "setup")
+SUBCOMMANDS = ("assemble", "dashboard", "update", "setup", "login", "logout", "whoami")
 
 
 def load_system_prompt() -> str:
@@ -70,7 +71,11 @@ def parse_args(argv: list[str] | None = None):
     dashboard.add_argument("--port", type=int, default=DASHBOARD_PORT)
 
     subparsers.add_parser("update", help="Update Deimos to the latest version")
-    subparsers.add_parser("setup", help="Enter or change API keys (saved to ~/.deimos/.env)")
+    subparsers.add_parser("setup", help="Choose your LLM provider and enter API keys (saved to ~/.deimos/.env)")
+    login = subparsers.add_parser("login", help="Sign in or create your Deimos account in the browser")
+    login.add_argument("--no-browser", action="store_true", help="Print the sign-in link instead of opening it")
+    subparsers.add_parser("logout", help="Sign out of your Deimos account")
+    subparsers.add_parser("whoami", help="Show which account is signed in")
 
     return parser.parse_args(argv)
 
@@ -129,16 +134,54 @@ print("\nDeimos is up to date.")
 
 
 def open_memory(ui, user_id, resume_id=None):
-    """Long-term memory when Supabase is configured and reachable, otherwise memory off."""
+    """Long-term memory for the signed-in account, otherwise memory off."""
     if not (SUPABASE_URL and SUPABASE_KEY):
-        return NullMemory("Supabase is not configured")
+        return NullMemory("no memory service is configured")
     if not user_id:
-        return NullMemory("DEIMOS_USER_ID is not set")
+        return NullMemory("you're not signed in")
     try:
         return MemoryManager(user_id=user_id, resume_id=resume_id)
     except Exception as e:
         ui.error(f"Long-term memory is unavailable, continuing without it: {e}")
         return NullMemory(str(e))
+
+
+def run_account_command(args) -> int:
+    """`deimos login`, `deimos logout`, `deimos whoami`. Returns the exit code."""
+    from auth.manager import get_auth
+    auth = get_auth()
+    if not auth.configured:
+        print("Deimos accounts aren't available: no memory service is configured.")
+        return 1
+    if args.command == "whoami":
+        print(f"Signed in as {auth.get_email()} ({auth.get_user_id()})" if auth.is_authenticated()
+              else "Not signed in. Run `deimos login`.")
+        return 0
+    if args.command == "logout":
+        email = auth.get_email()
+        auth.sign_out()
+        print(f"Signed out{f' of {email}' if email else ''}.")
+        return 0
+    from auth.login_server import run_login
+    if run_login(auth, open_browser=not args.no_browser):
+        print(f"Signed in as {auth.get_email()}.")
+        return 0
+    print("Not signed in.")
+    return 1
+
+
+def _first_sign_in_offer() -> bool:
+    """Open the sign-in page automatically only on the first run; afterwards just remind."""
+    from config import LOCAL_DIR
+    marker = LOCAL_DIR / ".sign_in_offered"
+    if marker.exists():
+        return False
+    try:
+        LOCAL_DIR.mkdir(parents=True, exist_ok=True)
+        marker.touch()
+    except OSError:
+        pass
+    return True
 
 
 def run_dashboard(port: int):
@@ -176,55 +219,60 @@ def main():
     if args.command == "setup":
         from commands.setup import run_setup
         sys.exit(0 if run_setup() else 1)
+    if args.command in ("login", "logout", "whoami"):
+        sys.exit(run_account_command(args))
 
+    from ui.terminal import stdin_is_terminal
     if not LLM_API_KEY:
         from commands.setup import run_setup
-        from ui.terminal import stdin_is_terminal
+        provider = get_provider(LLM_PROVIDER)
         if not stdin_is_terminal():
-            print("Deimos needs a Groq API key. Run `deimos setup` in a terminal to add one.")
+            print(f"Deimos needs an API key for {provider.label}. Run `deimos setup` in a terminal to add one.")
             sys.exit(1)
-        print("Welcome to Deimos. Let's add your API keys first.\n")
+        print("Welcome to Deimos. Let's set up your model provider first.\n")
         if not run_setup():
             sys.exit(1)
         # Restart so the new keys are picked up by the config loaded at import
         import subprocess
         sys.exit(subprocess.call([sys.executable, "-m", "main", *sys.argv[1:]]))
 
+    from auth.manager import get_auth
+    auth = get_auth()
+    if auth.configured and not auth.is_authenticated() and stdin_is_terminal() and _first_sign_in_offer():
+        from auth.login_server import run_login
+        print("Sign in to Deimos so it remembers you and your projects across sessions.")
+        if run_login(auth):
+            print(f"Signed in as {auth.get_email()}.\n")
+        else:
+            print("Skipped. Run `deimos login` any time to sign in.\n")
+
     ui = TerminalUI(verbose=getattr(args, "verbose", False))
     permissions = Permissions(ui, mode=args.mode or load_settings()["permission_mode"])
-    ui.print_logo()
-    ui.print_workdir(
-        os.getcwd(),
-        model=LLM_MODEL,
-        plan_mode=PLAN_MODE_DEFAULT and not getattr(args, "no_plan", False),
-        mode=permissions.mode,
-    )
-
-    user_id = DEIMOS_USER_ID
-    if not user_id:
-        # Use AuthManager if available to check login state instead of just .env
-        from auth.manager import AuthManager
-        auth = AuthManager()
-        if auth.is_authenticated():
-            # We are authenticated via OAuth, so we can override the missing .env ID
-            user_id = auth.get_user_id()
-
     plan_mode = PLAN_MODE_DEFAULT and not getattr(args, "no_plan", False)
-
     registry = build_registry()
 
     try:
-        llm = LLMClient()
+        llm = create_client()
         tools = ToolRegistry()
         system_prompt = load_system_prompt()
-        agent = build_agent(ui, llm, tools, system_prompt, plan_mode, user_id, permissions)
+    except Exception as e:
+        ui.error(f"Failed to initialize Deimos: {e}")
+        sys.exit(1)
+
+    ui.print_logo()
+    ui.print_workdir(os.getcwd(), model=f"{llm.model} ({get_provider(LLM_PROVIDER).label})",
+                     plan_mode=plan_mode, mode=permissions.mode, account=auth.get_email())
+
+    try:
+        agent = build_agent(ui, llm, tools, system_prompt, plan_mode, auth.get_user_id(), permissions)
     except Exception as e:
         ui.error(f"Failed to initialize Deimos: {e}")
         sys.exit(1)
 
     state = AppState(ui=ui, llm=llm, tools=tools, system_prompt=system_prompt, agent=agent)
     if not agent.memory.enabled:
-        ui.info(f"Long-term memory is off ({agent.memory.reason}). Run `deimos setup` to connect Supabase.")
+        hint = " Run `deimos login` to sign in." if auth.configured and not auth.is_authenticated() else ""
+        ui.info(f"Long-term memory is off: {agent.memory.reason}.{hint}")
     elif not agent.memory.search_available:
         ui.info("Memory search isn't set up, so all facts load up front. Run memory/migrations/001_search.sql "
                 "in Supabase to recall only what's relevant (see docs/installation.md).")

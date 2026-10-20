@@ -11,20 +11,33 @@ import os
 import json
 import asyncio
 from pathlib import Path
-from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
-from fastapi.responses import HTMLResponse
-from fastapi.middleware.cors import CORSMiddleware
+from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi.responses import HTMLResponse, PlainTextResponse
 
-from config import DEIMOS_USER_ID, SUPABASE_URL, SUPABASE_KEY
+from config import SUPABASE_URL, SUPABASE_KEY
 
 app = FastAPI(title="Deimos Dashboard")
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+# No CORS: the dashboard page is same-origin, and other websites must not be
+# able to read your memories from it. Requests addressed to any other host
+# name are refused too, which blocks DNS-rebinding tricks.
+_LOCAL_HOSTS = {"127.0.0.1", "localhost", "[::1]"}
+
+
+@app.middleware("http")
+async def only_local_hosts(request: Request, call_next):
+    host = (request.headers.get("host") or "").rsplit(":", 1)[0]
+    if host not in _LOCAL_HOSTS:
+        return PlainTextResponse("Forbidden", status_code=403)
+    return await call_next(request)
+
+
+def _user_id():
+    from auth.manager import get_auth
+    user_id = get_auth().get_user_id()
+    if not user_id:
+        raise HTTPException(status_code=503, detail="Not signed in. Run `deimos login`.")
+    return user_id
 
 # ── WebSocket Management ──────────────────────────────────────────────────────────
 
@@ -68,18 +81,17 @@ async def push_update(update: dict):
 def _get_supabase():
     if not SUPABASE_URL or not SUPABASE_KEY:
         raise HTTPException(status_code=503, detail="Supabase not configured")
-    from supabase import create_client
-    return create_client(SUPABASE_URL, SUPABASE_KEY)
+    from memory.supabase_client import get_client
+    return get_client()  # carries the signed-in user's token, so RLS applies
 
 @app.get("/api/conversations")
 def get_conversations(limit: int = 30):
-    if not DEIMOS_USER_ID:
-        raise HTTPException(status_code=503, detail="DEIMOS_USER_ID not configured")
+    user_id = _user_id()
     client = _get_supabase()
     result = (
         client.table("conversations")
         .select("id, title, started_at, ended_at")
-        .eq("user_id", DEIMOS_USER_ID)
+        .eq("user_id", user_id)
         .order("started_at", desc=True)
         .limit(limit)
         .execute()
@@ -100,13 +112,12 @@ def get_messages(conversation_id: str):
 
 @app.get("/api/memory/facts")
 def get_facts():
-    if not DEIMOS_USER_ID:
-        raise HTTPException(status_code=503, detail="DEIMOS_USER_ID not configured")
+    user_id = _user_id()
     client = _get_supabase()
     result = (
         client.table("semantic_memories")
         .select("key, value, confidence, frequency, last_updated")
-        .eq("user_id", DEIMOS_USER_ID)
+        .eq("user_id", user_id)
         .order("confidence", desc=True)
         .execute()
     )
@@ -114,13 +125,12 @@ def get_facts():
 
 @app.get("/api/memory/projects")
 def get_project_facts():
-    if not DEIMOS_USER_ID:
-        raise HTTPException(status_code=503, detail="DEIMOS_USER_ID not configured")
+    user_id = _user_id()
     client = _get_supabase()
     result = (
         client.table("project_memories")
         .select("project_name, key, value, confidence, last_updated")
-        .eq("user_id", DEIMOS_USER_ID)
+        .eq("user_id", user_id)
         .order("project_name")
         .execute()
     )
@@ -131,13 +141,12 @@ def get_project_facts():
 
 @app.get("/api/memory/episodic")
 def get_episodic(limit: int = 10):
-    if not DEIMOS_USER_ID:
-        raise HTTPException(status_code=503, detail="DEIMOS_USER_ID not configured")
+    user_id = _user_id()
     client = _get_supabase()
     result = (
         client.table("episodic_memories")
         .select("summary, created_at")
-        .eq("user_id", DEIMOS_USER_ID)
+        .eq("user_id", user_id)
         .order("created_at", desc=True)
         .limit(limit)
         .execute()
@@ -162,9 +171,10 @@ def get_plans(project_dir: str = None):
 
 @app.get("/api/status")
 def get_status():
+    from auth.manager import get_auth
     return {
         "supabase_configured": bool(SUPABASE_URL and SUPABASE_KEY),
-        "user_id_configured": bool(DEIMOS_USER_ID),
+        "signed_in": bool(get_auth().get_user_id()),
         "cwd": os.getcwd(),
     }
 

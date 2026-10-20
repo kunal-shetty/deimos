@@ -179,12 +179,13 @@ class SubAgent:
 
 def run_subagents(parent, tasks: list[dict], max_parallel: int) -> list[SubAgentReport]:
     """Run tasks in parallel sub-agents, serving their prompts on this (the main) thread."""
-    from llm.client import LLMClient
+    from llm.providers import create_client
 
     broker, stop, lock = PromptBroker(), threading.Event(), threading.Lock()
     labels = _labels(tasks)
     parent.claims = FileClaims()
-    clients = [LLMClient(model=parent.llm.model) for _ in tasks]
+    provider = getattr(getattr(parent.llm, "provider", None), "name", None)
+    clients = [create_client(model=parent.llm.model, provider=provider) for _ in tasks]
     agents = [
         SubAgent(parent, label, str(t["task"]), SubAgentUI(parent.ui, label, broker, lock), stop, client)
         for label, t, client in zip(labels, tasks, clients)

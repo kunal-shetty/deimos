@@ -31,6 +31,8 @@ def _display_path(path: str) -> str:
     return path if rel.startswith("..") else rel
 
 
+GIT_STATUS_LINES = 30
+
 SESSION_SUMMARY_KEY = "session_summary"
 SESSION_SUMMARY_HEADER = (
     "## Earlier in this session\n"
@@ -163,30 +165,44 @@ class Agent:
 
     # ── Core execution loop ──────────────────────────────────────────────────
 
-    def _inject_git_context(self):
-        """Inject current git state as a transient system message."""
+    def _git_context(self) -> str | None:
+        """A short snapshot of the git state: branch, changed files, recent commits."""
+        def git(*cmd):
+            return subprocess.check_output(["git", *cmd], text=True, stderr=subprocess.DEVNULL, timeout=5).strip()
         try:
-            branch = subprocess.check_output(["git", "branch", "--show-current"], text=True, stderr=subprocess.DEVNULL, timeout=5).strip()
-            diff = subprocess.check_output(["git", "diff", "--staged"], text=True, stderr=subprocess.DEVNULL, timeout=5).strip()
-            log = subprocess.check_output(["git", "log", "--oneline", "-5"], text=True, stderr=subprocess.DEVNULL, timeout=5).strip()
-
-            git_block = f"### Git Context\n- Branch: {branch}\n"
-            if diff:
-                git_block += f"- Staged Changes:\n```diff\n{diff}\n```\n"
-            if log:
-                git_block += f"- Recent Log:\n{log}"
-
-            self.ctx.set_transient("git", git_block)
+            branch = git("branch", "--show-current")
+            status = git("status", "--short").splitlines()
+            log = git("log", "--oneline", "-5")
         except Exception:
-            self.ctx.set_transient("git", None)  # Not a git repo or git not installed
+            return None  # not a git repo, or git isn't installed
+        lines = [f"### Git", f"- Branch: {branch or '(detached)'}"]
+        if status:
+            shown = "\n".join(f"  {s}" for s in status[:GIT_STATUS_LINES])
+            more = f"\n  ... {len(status) - GIT_STATUS_LINES} more" if len(status) > GIT_STATUS_LINES else ""
+            lines.append(f"- Uncommitted changes:\n{shown}{more}")
+        if log:
+            lines.append(f"- Recent commits:\n" + "\n".join(f"  {l}" for l in log.splitlines()))
+        return "\n".join(lines)
 
-    def _recall(self, user_input: str):
-        """Swap in the memories relevant to this message (replaced every turn)."""
+    def _turn_message(self, user_input: str) -> str:
+        """
+        The user's message plus this turn's context (git state, recalled
+        memories). Context goes into the turn itself rather than the system
+        prompt, so earlier turns and the system prompt never change: that keeps
+        the prompt cache warm and, on Claude, earlier thinking valid.
+        """
+        notes = []
         try:
-            block = self.memory.recall(user_input)
+            recalled = self.memory.recall(user_input)
         except Exception:
-            block = None
-        self.ctx.set_transient("recall", block)
+            recalled = None
+        for block in (self._git_context(), recalled):
+            if isinstance(block, str) and block.strip():
+                notes.append(block)
+        if not notes:
+            return user_input
+        return ("[Context added by Deimos for this message, not written by the user]\n"
+                + "\n\n".join(notes) + "\n\n[User message]\n" + user_input)
 
     def _inject_workflow_status(self):
         """Expose the active plan (and how to report progress) as a transient system block."""
@@ -212,10 +228,7 @@ class Agent:
         self._unverified.clear()
         self._verify_attempts = self._stop_retries = 0
         self.memory.detect_and_inject_project(user_input, self.ctx)
-        self._recall(user_input)
-        self._inject_git_context()
-
-        self.ctx.add_user(user_input)
+        self.ctx.add_user(self._turn_message(user_input))
         self.memory.save_message("user", user_input)
 
         # If we have an active plan, inject its current state into the context

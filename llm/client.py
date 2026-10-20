@@ -3,25 +3,30 @@ import re
 import threading
 import time
 import requests
-from config import LLM_API_KEY, LLM_MODEL, LLM_MODEL_FAST
+from config import LLM_API_KEY, LLM_MODEL, LLM_PROVIDER
+from llm.providers import get_provider
 
-GROQ_API_URL = "https://api.groq.com/openai/v1/chat/completions"
 RETRY_ATTEMPTS = 5
 RETRY_BASE_DELAY = 2   # seconds — doubles each attempt
 REQUEST_TIMEOUT = 180  # (connect, read) seconds — never hang forever on a stuck connection
 
 
 class LLMClient:
-    """Groq API client using raw HTTP requests (OpenAI-compatible endpoint)."""
+    """Client for OpenAI-compatible chat-completions APIs: Groq, OpenAI, OpenRouter."""
 
-    def __init__(self, model: str | None = None):
-        if not LLM_API_KEY:
-            raise ValueError("GROQ_API_KEY is not set. Add it to your .env file.")
+    def __init__(self, model: str | None = None, provider: str | None = None, api_key: str | None = None):
+        self.provider = get_provider(provider or LLM_PROVIDER)
+        key = api_key or (LLM_API_KEY if self.provider.name == LLM_PROVIDER else None)
+        if not key:
+            raise ValueError(f"{self.provider.key_env} is not set. Run `deimos setup` to add your {self.provider.label} key.")
+        self._url = f"{self.provider.base_url}/chat/completions"
         self._headers = {
-            "Authorization": f"Bearer {LLM_API_KEY}",
+            "Authorization": f"Bearer {key}",
             "Content-Type": "application/json",
         }
-        self.model = model or LLM_MODEL
+        if self.provider.name == "openrouter":
+            self._headers.update({"HTTP-Referer": "https://github.com/kunal-shetty/deimos", "X-Title": "Deimos"})
+        self.model = model or (LLM_MODEL if self.provider.name == LLM_PROVIDER else self.provider.main_model)
         # Cumulative token usage for the session (updated on every call)
         self.total_input_tokens = 0
         self.total_output_tokens = 0
@@ -40,6 +45,16 @@ class LLMClient:
         """Switch the model used for subsequent completions."""
         self.model = model_name
 
+    def _limits(self, max_tokens: int, temperature: float | None) -> dict:
+        """Token limit and sampling fields, in the form this provider accepts."""
+        if self.provider.name == "openai":
+            # OpenAI's reasoning models take max_completion_tokens and only the default temperature
+            return {"max_completion_tokens": max_tokens}
+        fields = {"max_tokens": max_tokens}
+        if temperature is not None:
+            fields["temperature"] = temperature
+        return fields
+
     def complete(self, system: str, messages: list[dict], tools: list[dict], max_tokens: int = 4096, temperature: float = 1.0) -> dict:
         """
         Send a completion request to Groq with automatic retry on 429.
@@ -56,8 +71,7 @@ class LLMClient:
 
         payload = {
             "model": self.model,
-            "max_tokens": max_tokens,
-            "temperature": temperature,
+            **self._limits(max_tokens, temperature),
             "messages": oai_messages,
         }
         if oai_tools:
@@ -111,11 +125,12 @@ class LLMClient:
 
         payload = {
             "model": self.model,
-            "max_tokens": max_tokens,
-            "temperature": temperature,
+            **self._limits(max_tokens, temperature),
             "messages": oai_messages,
             "stream": True,
         }
+        if self.provider.name in ("openai", "openrouter"):
+            payload["stream_options"] = {"include_usage": True}
         if oai_tools:
             payload["tools"] = oai_tools
             payload["tool_choice"] = "auto"
@@ -225,21 +240,27 @@ class LLMClient:
 
         payload = {
             "model": self.model,
-            "max_tokens": max_tokens,
-            "temperature": temperature,
+            **self._limits(max_tokens, temperature),
             "messages": oai_messages,
             "response_format": {"type": "json_object"},
         }
 
-        response = self._post_with_retry(payload)
+        try:
+            response = self._post_with_retry(payload)
+        except requests.HTTPError as e:
+            if e.response is None or e.response.status_code != 400:
+                raise
+            payload.pop("response_format")  # some models behind OpenRouter don't take JSON mode
+            response = self._post_with_retry(payload)
         data = response.json()
         self._track_usage(data.get("usage"))
         content = data["choices"][0]["message"].get("content") or "{}"
 
         try:
-            return json.loads(content)
-        except json.JSONDecodeError:
+            parsed = parse_json_text(content)
+        except ValueError:
             return {"error": "Failed to parse LLM response as JSON", "raw": content}
+        return parsed if isinstance(parsed, dict) else {"error": "Expected a JSON object", "raw": content}
 
     def chat(self, system: str, user: str, max_tokens: int = 512, temperature: float = 0.3) -> str | None:
         """Plain one-shot text completion (no tools). Returns None on any failure."""
@@ -257,7 +278,7 @@ class LLMClient:
         """POST with exponential backoff on 429 rate limit responses."""
         delay = RETRY_BASE_DELAY
         for attempt in range(1, RETRY_ATTEMPTS + 1):
-            response = requests.post(GROQ_API_URL, headers=self._headers, json=payload,
+            response = requests.post(self._url, headers=self._headers, json=payload,
                                      stream=stream, timeout=REQUEST_TIMEOUT)
 
             if response.status_code == 429:
@@ -284,13 +305,14 @@ _fast_client: LLMClient | None = None
 _fast_lock = threading.Lock()
 
 
-def fast_llm() -> LLMClient:
+def fast_llm():
     """Shared client on the fast model, for side jobs that don't need the main model."""
     global _fast_client
     with _fast_lock:
         if _fast_client is None:
             from settings import load_settings
-            _fast_client = LLMClient(model=load_settings()["models"].get("fast") or LLM_MODEL_FAST)
+            from llm.providers import create_client
+            _fast_client = create_client(model=load_settings()["models"].get("fast"), fast=True)
         return _fast_client
 
 
@@ -366,6 +388,7 @@ def _convert_messages(messages: list[dict]) -> list[dict]:
                     **({"tool_calls": tool_calls} if tool_calls else {}),
                 })
             elif isinstance(content, dict):
-                oai.append(content)
+                # drop provider-specific extras (e.g. "_anthropic" blocks) kept for replay
+                oai.append({k: v for k, v in content.items() if not k.startswith("_")})
 
     return oai

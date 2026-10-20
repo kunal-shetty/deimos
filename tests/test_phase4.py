@@ -238,7 +238,7 @@ class FakeSubLLM:
 def test_delegate_runs_tasks_in_parallel_and_reports(home, monkeypatch):
     home(user={"subagents": {"max_parallel": 2}, "permission_mode": "auto"})
     FakeSubLLM.threads, FakeSubLLM.barrier = set(), threading.Barrier(2)
-    monkeypatch.setattr("llm.client.LLMClient", FakeSubLLM)
+    monkeypatch.setattr("llm.providers.create_client", lambda model=None, provider=None, fast=False: FakeSubLLM(model))
     agent = _agent(_scripted_llm(), mode="auto")
     agent.llm.model = "m"
 

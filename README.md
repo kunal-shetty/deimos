@@ -32,23 +32,23 @@ irm https://raw.githubusercontent.com/kunal-shetty/deimos/main/scripts/install.p
 The installer puts Deimos in its own environment under `~/.deimos` and adds a `deimos` command
 to your PATH. Open a new terminal afterwards, then run `deimos` in any project folder.
 
-### 2. Add your keys
+### 2. Bring your model key
 
-The first run asks for your [Groq API key](https://console.groq.com/keys) and saves it to
-`~/.deimos/.env`. Run `deimos setup` any time to add or change keys:
+The first run asks which model provider you use and for its API key: **Groq**, **Anthropic
+(Claude)**, **OpenAI** or **OpenRouter**. It checks the key and saves it to `~/.deimos/.env`.
+Run `deimos setup` any time to switch providers or add the optional keys:
 
 | Key | Needed for |
 |---|---|
-| `GROQ_API_KEY` | Required: the model behind Deimos |
+| `GROQ_API_KEY` / `ANTHROPIC_API_KEY` / `OPENAI_API_KEY` / `OPENROUTER_API_KEY` | Required: one provider |
 | `TAVILY_API_KEY` | Web search (optional) |
-| `TYPESAFE_API_KEY` | Jev structured decisions; falls back to Groq without it (optional) |
-| `SUPABASE_URL`, `SUPABASE_KEY`, `DEIMOS_USER_ID` | Long-term memory across sessions (optional) |
+| `TYPESAFE_API_KEY` | Jev structured decisions; without it your provider's fast model decides (optional) |
 
-### 3. Long-term memory (optional)
+### 3. Sign in
 
-Without Supabase, Deimos works normally but forgets everything when a session ends. To keep
-memory between sessions, create a Supabase project, run the setup SQL from the
-[Installation Guide](docs/installation.md), and add its details with `deimos setup`.
+Then a sign-in page opens in your browser. Create an account with your email and a password
+(or sign in), and Deimos remembers you and your projects across sessions. Skip it and Deimos
+still works, with memory off. `deimos login`, `deimos logout` and `deimos whoami` manage it.
 
 ### Developing Deimos
 ```bash

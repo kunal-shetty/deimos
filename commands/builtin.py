@@ -161,7 +161,8 @@ class StatusCommand(Command):
             "Conversation ID": agent.memory.conversation_id or "—",
             "Active project": agent.memory._active_project or "—",
             "Messages in context": len(agent.ctx.messages),
-            "Model": state.llm.model,
+            "Account": _account_status(),
+            "Model": f"{state.llm.model} ({state.llm.provider.label})",
             "Fast model": _fast_model_name(),
             "Decisions": _decider_status(),
             "Session tokens": f"↑{state.llm.total_input_tokens} ↓{state.llm.total_output_tokens}",
@@ -169,6 +170,30 @@ class StatusCommand(Command):
             "Plan mode": "on" if agent.plan_mode else "off",
             "Verbose": "on" if state.ui.verbose else "off",
         })
+
+
+def _account_status() -> str:
+    from auth.manager import get_auth
+    auth = get_auth()
+    if not auth.configured:
+        return "accounts not available"
+    return auth.get_email() or "not signed in (deimos login)"
+
+
+class AccountCommand(Command):
+    name = "account"
+    description = "Show the signed-in account, or sign out with /account logout"
+    usage = "/account [logout]"
+    def run(self, args, state):
+        from auth.manager import get_auth
+        auth = get_auth()
+        if args.strip().lower() == "logout":
+            auth.sign_out()
+            state.ui.info("Signed out. Memory stays off until you run `deimos login` and restart Deimos.")
+            return
+        state.ui.info(f"Account: {_account_status()}")
+        if not auth.is_authenticated() and auth.configured:
+            state.ui.info("Run `deimos login` in a terminal to sign in or create an account.")
 
 
 def _fast_model_name() -> str:
@@ -195,17 +220,22 @@ class ModelCommand(Command):
     usage = "/model [model_name]"
     def run(self, args, state):
         new_model = args.strip()
+        provider = state.llm.provider
         if not new_model:
-            state.ui.info(f"Current model: {state.llm.model}")
+            state.ui.info(f"Current model: {state.llm.model} ({provider.label}). "
+                          "Change provider with `deimos setup`.")
             return
         state.llm.set_model(new_model)
         try:
-            from config import LOCAL_DIR, MODEL_FILE
+            import json
+            from config import LOCAL_DIR, MODEL_FILE, saved_models
+            models = saved_models()
+            models[provider.name] = new_model
             LOCAL_DIR.mkdir(parents=True, exist_ok=True)
-            MODEL_FILE.write_text(new_model, encoding="utf-8")
+            MODEL_FILE.write_text(json.dumps(models, indent=2), encoding="utf-8")
         except Exception:
             pass
-        state.ui.info(f"Switched to model: {new_model} (saved as default)")
+        state.ui.info(f"Switched to model: {new_model} (saved as your {provider.label} default)")
 
 
 class VerboseCommand(Command):
@@ -413,7 +443,7 @@ def build_registry():
         MemoryCommand, ProjectsCommand, ProjectCommand, TitleCommand, DeleteCommand,
         StatusCommand, ModelCommand, VerboseCommand, ClearScreenCommand,
         PlanCommand, PlansCommand, PlanRejectCommand, DashboardCommand,
-        InitCommand, InstructionsCommand, ModeCommand, UndoCommand, CheckpointsCommand, RecallCommand,
+        InitCommand, InstructionsCommand, ModeCommand, UndoCommand, CheckpointsCommand, RecallCommand, AccountCommand,
     ]:
         registry.register(cmd_cls())
     global REGISTRY

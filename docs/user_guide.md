@@ -49,6 +49,10 @@ Deimos supports several in-session commands to manage your experience:
 Deimos loads `~/.deimos/DEIMOS.md` plus every `DEIMOS.md` from the filesystem root down to the
 working directory; the closest one takes precedence. Edit them freely — `/reset` reloads them.
 
+### Account
+- `/account`: Show which account is signed in; `/account logout` signs out.
+- Outside a session: `deimos login` (opens the sign-in page), `deimos logout`, `deimos whoami`.
+
 ### Memory & Projects
 - `/memory`: Show what Deimos remembers about you globally.
 - `/projects`: List all projects Deimos knows about.
