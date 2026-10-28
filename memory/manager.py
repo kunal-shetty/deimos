@@ -39,11 +39,21 @@ class MemoryManager:
         self._core_fact_lines: set[str] = set()
 
         self.resumed = False
-        if resume_id:
-            self.conversations.resume_conversation(resume_id)
-            self.resumed = True
-        else:
-            self.conversations.start_conversation()
+        try:
+            if resume_id:
+                self.conversations.resume_conversation(resume_id)
+                self.resumed = True
+            else:
+                self.conversations.start_conversation()
+        except Exception as e:
+            # 23503: the account has no public.users row, which 002_auth_rls.sql creates
+            if getattr(e, "code", None) == "23503" or "23503" in str(e):
+                raise RuntimeError(
+                    "your account has no row in the users table. Run "
+                    "memory/migrations/002_auth_rls.sql in the Supabase SQL editor "
+                    "(see docs/installation.md)."
+                ) from e
+            raise
 
     # ── Startup: build enriched system prompt ──────────────────────────────────
 
