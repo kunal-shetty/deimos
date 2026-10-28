@@ -6,6 +6,7 @@ from .base import BaseTool
 from .read_file import ReadFileTool
 from .write_file import WriteFileTool
 from .run_command import RunCommandTool
+from .sandbox_shell import SandboxShellTool, available as sandbox_shell_available
 from .list_directory import ListDirectoryTool
 from .search_codebase import SearchCodebaseTool
 from .edit_file import EditFileTool
@@ -53,6 +54,8 @@ class ToolRegistry:
             GitHubPRTool(),
         ]:
             self.register(tool)
+        if sandbox_shell_available():
+            self.register(SandboxShellTool())
 
     def register(self, tool: BaseTool, is_mcp: bool = False):
         self._tools[tool.name] = tool
