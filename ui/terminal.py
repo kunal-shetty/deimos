@@ -130,6 +130,7 @@ TOOL_LABELS = {
     "write_file":      "Write",
     "edit_file":       "Update",
     "run_command":     "Run",
+    "sandbox_shell":   "Shell",
     "list_directory":  "List",
     "search_codebase": "Search",
     "list_skills":     "Skills",
@@ -242,7 +243,7 @@ def tool_summary(name: str, inputs: dict) -> str:
         tasks = [t for t in inputs.get("tasks") or [] if isinstance(t, dict)]
         ids = ", ".join(str(t.get("id") or f"t{i}") for i, t in enumerate(tasks, 1))
         return f"{len(tasks)} task{'s' if len(tasks) != 1 else ''}: {ids}"
-    if name == "run_command":
+    if name in ("run_command", "sandbox_shell"):
         cwd = f"  (in {inputs['cwd']})" if inputs.get("cwd") else ""
         return f"{inputs.get('command', '')}{cwd}"
     if name == "list_directory":
