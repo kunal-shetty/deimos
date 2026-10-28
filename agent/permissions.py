@@ -128,12 +128,14 @@ class Permissions:
 
     def _exec_grant(self, tool, inputs: dict) -> tuple[str, str] | None:
         """(grant key, what "don't ask again" covers), or None when it can't be granted."""
-        if tool.name != "run_command":
+        if tool.name not in ("run_command", "sandbox_shell"):
             return (f"tool:{tool.name}", tool.name)
         command = inputs.get("command", "").strip()
         if not command or _COMPOUND_RE.search(command):
             return None
         program = command.split()[0]
+        if tool.name == "sandbox_shell":
+            return (f"shell:{program}", f"sandboxed `{program}` commands")
         return (f"cmd:{program}", f"`{program}` commands")
 
     def _ask(self, ui, tool, inputs, change, grant, danger: bool = False, reason: str | None = None) -> Verdict:
@@ -141,7 +143,7 @@ class Permissions:
 
         detail = []
         if change is None or tool.kind != "edit":
-            prompt = "$ " if tool.name == "run_command" else ""
+            prompt = "$ " if tool.name in ("run_command", "sandbox_shell") else ""
             detail.append(f"{WHITE}{prompt}{tool_summary(tool.name, inputs)}{RESET}")
         if reason:
             detail.append(f"{RED if danger else YELLOW}Flagged: {reason}{RESET}")
@@ -152,6 +154,9 @@ class Permissions:
             question = f"Do you want to make this edit to {target}?"
         elif tool.name == "run_command":
             title = "Potentially destructive command" if danger else "Run command"
+            question = "Do you want to run this command?"
+        elif tool.name == "sandbox_shell":
+            title = "Run sandboxed command"
             question = "Do you want to run this command?"
         else:
             title = tool.name.replace("_", " ").capitalize()
