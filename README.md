@@ -74,6 +74,16 @@ python -m evals serve          # dashboard on http://127.0.0.1:8421
 - **Web Integration**: Real-time web search and documentation extraction via Tavily.
 - **Git Lifecycle**: Native support for Git operations and GitHub PR management.
 - **Real-time Dashboard**: A FastAPI-powered web UI to monitor the agent's internal thoughts and memory.
+- **Sandboxed execution**: `sandbox_run` in Docker (optionally gVisor/Kata microVM runtimes) or E2B microVMs, deny-by-default egress allowlist, secrets passed in by name only.
+- **Deterministic guardrails**: fixed rules decide before any mode or model does; the agent can't loosen its own config.
+- **Rollback**: shadow-git workspace snapshots before every command; failing checks roll back and retry.
+- **Parallel and background work**: sub-agents in git worktrees, best-of-N attempts, `deimos bg` jobs that resume after a crash and can open a PR.
+- **Spec-driven mode**: `/spec` writes an editable spec; approval builds from it.
+- **Procedural memory**: learned how-tos from past fixes, consolidated between sessions.
+- **MCP and A2A**: use MCP servers' tools; serve this repo to other agents over A2A.
+- **Observability and evals**: OpenTelemetry GenAI traces (`/trace`), SWE-style eval tasks with hidden tests and an LLM judge.
+
+See [Agent infrastructure](docs/agent_infrastructure.md) for how each piece works and how to configure it.
 
 ## Basic Usage
 

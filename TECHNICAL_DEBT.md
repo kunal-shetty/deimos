@@ -13,9 +13,21 @@ This document tracks known architectural weaknesses, bugs, and planned improveme
 - [x] **Windows encoding crash**: Unicode box-drawing/emoji in the TUI raised `UnicodeEncodeError` when stdout wasn't UTF-8 (piped output, cp1252 console). `ui/terminal.py` now force-reconfigures stdout/stderr to UTF-8.
 - [x] **Typewriter effect**: removed the char-by-char delay (≈10ms/char made long answers crawl); replaced with immediate markdown rendering after stream end.
 
+## Agent infrastructure: known limits (November 2026)
+
+- **Docker and E2B backends are untested against a live daemon/account**: unit tests cover command construction and policy; the development machine had neither Docker nor an E2B key. Run `/sandbox` and a `sandbox_run` smoke test on a Docker host before relying on it.
+- **Local sandbox fallback is not isolation**: it scrubs env vars and sets proxy variables, which programs may ignore. Permissions treat it as unsandboxed.
+- **E2B egress**: network is on/off only; the host allowlist isn't enforced there. Deleted files aren't synced back.
+- **No Firecracker backend of our own**: microVM isolation comes from E2B (Firecracker) or a Kata Docker runtime. Firecracker directly needs Linux + KVM.
+- **Background jobs are single-machine**: SQLite journal + resume, not a workflow engine (Temporal/Inngest). A cancelled job's process may still write status.
+- **Code index is symbol-level, not LSP**: no type resolution; references are word-boundary matches.
+- **Snapshots skip gitignored files** (node_modules, .env, build output) and are disabled for directories over `snapshots.max_files`.
+- **Model routing is heuristic and off by default**: enable per project once evals show it doesn't cost quality.
+- **Progressive tool loading changes the tool list mid-session**, which invalidates the provider's prompt cache from the tools onward (loaded tools are appended to keep the earlier prefix).
+
 ## Critical Gaps (Remaining)
 
-- [ ] **Context window management**: `Context` grows unbounded; long sessions will eventually exceed the model's context. Needs summarization/truncation of old turns.
+- [x] **Context window management**: old turns are summarized into a rolling session summary and archived (`_compact_if_needed`).
 - [ ] **Dashboard dead without DB**: agent pushes events to `http://host:port/api/push` on every turn even when the dashboard isn't running (0.1s timeout each — silent but wasteful). Consider a push-enabled flag or in-proc event bus.
 - [ ] **Tool error handling**: tool failures are plain strings matched by prefix (`"Error:"`); structured error objects would make agent recovery much more reliable.
 - [ ] **`update_message_importance` match fragility**: the async scorer patches the last message via a `LIKE` on content prefix; special characters (`%`, `_`) are escaped only for `%`. Consider storing a client-side message id instead.

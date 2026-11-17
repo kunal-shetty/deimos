@@ -355,7 +355,7 @@ class UndoCommand(Command):
         for path in result.failed:
             state.ui.error(f"Could not restore {path}")
         state.ui.info(f"Undid: {result.checkpoint.label}")
-        state.ui.info("Changes made by shell commands are not tracked and were not undone.")
+        state.ui.info("This undid file edits only. To also undo what commands changed, use /snapshots and /rollback.")
 
 
 class CheckpointsCommand(Command):
@@ -445,6 +445,9 @@ def build_registry():
         PlanCommand, PlansCommand, PlanRejectCommand, DashboardCommand,
         InitCommand, InstructionsCommand, ModeCommand, UndoCommand, CheckpointsCommand, RecallCommand, AccountCommand,
     ]:
+        registry.register(cmd_cls())
+    from commands.advanced import ADVANCED_COMMANDS
+    for cmd_cls in ADVANCED_COMMANDS:
         registry.register(cmd_cls())
     global REGISTRY
     REGISTRY = registry

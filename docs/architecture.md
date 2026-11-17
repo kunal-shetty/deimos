@@ -36,8 +36,17 @@ Deimos uses a multi-tiered memory system to avoid context window overflow while 
 - **Storage**: `project_memories` table.
 - **Process**: When a project is detected in the input, Deimos loads the relevant facts for that project into the system prompt.
 
+### e. Procedural Memory (How-tos)
+- **Scope**: Lessons from past fixes, per project or global.
+- **Storage**: `~/.deimos/procedures.json` (local, works without an account).
+- **Process**: After a request that hit a problem and still finished, the fast model extracts a trigger and steps; matching procedures are recalled into later requests and consolidated between sessions.
+
 ## 3. Tool Registry
 Deimos uses a registry-based system for extensibility. Every tool inherits from `BaseTool`, defining its own `input_schema` and `run` logic. This allows the agent to dynamically discover and call capabilities like Git, Web Search, and File System operations.
+
+Only core tools are sent with every request; the rest load on demand through `load_tools`.
+Sandboxing, guardrails, snapshots, worktrees, background jobs, MCP/A2A, tracing and the eval
+harness are described in [Agent infrastructure](agent_infrastructure.md).
 
 ## 4. Dashboard & Monitoring
 The dashboard provides a read-only window into the agent's brain. It connects to the Supabase backend to visualize memory and uses WebSockets to stream the agent's internal thought process in real-time.

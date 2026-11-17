@@ -92,8 +92,16 @@ def _write_files(root: Path, files: dict[str, str]):
 def make_llm(task: Task, mode: str, model: str | None):
     if mode == "scripted":
         return ScriptedLLM(task.script or [], repairs=task.repairs, repeat_last=task.repeat_last)
-    from llm.client import LLMClient
-    return LLMClient(model=model)
+    from llm.providers import create_client
+    return create_client(model=model)
+
+
+def make_judge(mode: str, judge_model: str | None):
+    """The model that scores llm_judge checks: live runs only (scripted runs skip those checks)."""
+    if mode != "live":
+        return None
+    from llm.providers import create_client
+    return create_client(model=judge_model)
 
 
 def live_available() -> bool:
@@ -101,10 +109,11 @@ def live_available() -> bool:
     return bool(LLM_API_KEY)
 
 
-def run_task(task: Task, mode: str = "scripted", model: str | None = None, keep_workdir: bool = False) -> dict:
+def run_task(task: Task, mode: str = "scripted", model: str | None = None, keep_workdir: bool = False,
+             judge_model: str | None = None) -> dict:
     """Run one task and return a JSON-serialisable result."""
     base = {
-        "task_id": task.id, "name": task.name, "category": task.category, "mode": mode,
+        "task_id": task.id, "name": task.name, "category": task.category, "mode": mode, "scores": {},
         "checks": [], "metrics": {}, "trace": [], "tool_calls": [], "changed_files": [],
         "final_text": "", "error": None, "workdir": None,
     }
@@ -114,10 +123,11 @@ def run_task(task: Task, mode: str = "scripted", model: str | None = None, keep_
         return {**base, "status": "skipped", "error": "GROQ_API_KEY is not set"}
 
     with _RUN_LOCK:
-        return _run_locked(task, mode, model, keep_workdir, base)
+        return _run_locked(task, mode, model, keep_workdir, base, judge_model)
 
 
-def _run_locked(task: Task, mode: str, model: str | None, keep_workdir: bool, base: dict) -> dict:
+def _run_locked(task: Task, mode: str, model: str | None, keep_workdir: bool, base: dict,
+                judge_model: str | None = None) -> dict:
     import agent.core as core
     import agent.instructions as instructions
     import settings as settings_mod
@@ -133,6 +143,8 @@ def _run_locked(task: Task, mode: str, model: str | None, keep_workdir: bool, ba
     project, home = sandbox / "project", sandbox / "home"
     project.mkdir()
     home.mkdir()
+    # Each run starts with no learned procedures, and doesn't learn any: runs stay independent
+    (home / "settings.json").write_text('{"memory": {"procedural": false}}', encoding="utf-8")
     _write_files(project, task.files)
     initial = _snapshot(project)
 
@@ -201,12 +213,16 @@ def _run_locked(task: Task, mode: str, model: str | None, keep_workdir: bool, ba
             if not final_text:
                 final_text = next((e["text"] for e in reversed(trace.of("llm")) if e.get("text")), "")
 
+            changed = _changed_files(initial, _snapshot(project))
+            _write_files(project, task.hidden_files)  # SWE-style tests the agent never saw
+            judge = make_judge(mode, judge_model) if any(c["type"] == "llm_judge" for c in task.checks) else None
             ctx = RunContext(
                 workdir=project, trace=trace, initial_files=initial, final_text=final_text,
                 script_exhausted=bool(getattr(inner, "exhausted", False)), tool_calls=tool_calls,
+                task_prompt=task.prompt, changed_files=changed, judge=judge,
             )
-            checks = [evaluate(c, ctx) for c in task.checks]
-            changed = _changed_files(initial, _snapshot(project))
+            checks = [evaluate(c, ctx) for c in task.checks if c["type"] != "llm_judge" or judge is not None]
+            result["scores"] = {"judge": ctx.scores["judge"][0]} if ctx.scores.get("judge") else {}
             if status == "ran":
                 status = "passed" if all(c.passed for c in checks) else "failed"
             else:
@@ -243,7 +259,15 @@ def _run_locked(task: Task, mode: str, model: str | None, keep_workdir: bool, ba
 def summarize(results: list[dict]) -> dict:
     ran = [r for r in results if r["status"] != "skipped"]
     passed = [r for r in ran if r["status"] == "passed"]
+    judged = [r["scores"]["judge"] for r in ran if (r.get("scores") or {}).get("judge") is not None]
+    categories = {}
+    for r in ran:
+        cat = categories.setdefault(r.get("category") or "other", {"ran": 0, "passed": 0})
+        cat["ran"] += 1
+        cat["passed"] += r["status"] == "passed"
     return {
+        "judge_mean": round(sum(judged) / len(judged), 2) if judged else None,
+        "by_category": categories,
         "total": len(results),
         "ran": len(ran),
         "passed": len(passed),
@@ -258,11 +282,11 @@ def summarize(results: list[dict]) -> dict:
 
 
 def run_suite(task_ids: list[str] | None = None, mode: str = "scripted", model: str | None = None,
-              on_result=None) -> list[dict]:
+              on_result=None, judge_model: str | None = None) -> list[dict]:
     tasks = [t for t in SUITE if not task_ids or t.id in task_ids]
     results = []
     for task in tasks:
-        result = run_task(task, mode=mode, model=model)
+        result = run_task(task, mode=mode, model=model, judge_model=judge_model)
         results.append(result)
         if on_result:
             on_result(result)

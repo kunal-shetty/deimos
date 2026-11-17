@@ -35,7 +35,7 @@ from dataclasses import dataclass
 ACTIONS = ("deny", "ask", "allow")
 _RANK = {"deny": 0, "ask": 1, "allow": 2}
 
-COMMAND_TOOLS = ("run_command", "sandbox_run", "sandbox_shell")
+COMMAND_TOOLS = ("run_command", "sandbox_run", "sandbox_shell", "run_tool_script")
 
 
 @dataclass(frozen=True)
@@ -182,7 +182,7 @@ class Guardrails:
 
     def evaluate(self, tool_name: str, inputs: dict, paths: list[str] | None = None,
                  tool_kind: str | None = None) -> Decision:
-        command = inputs.get("command") if tool_name in COMMAND_TOOLS or "command" in inputs else None
+        command = (inputs.get("command") or inputs.get("code")) if tool_name in COMMAND_TOOLS or "command" in inputs else None
         if command is not None and not isinstance(command, str):
             command = str(command)
         paths = list(paths or [])

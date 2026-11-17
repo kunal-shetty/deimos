@@ -2,7 +2,8 @@
 Command line for the eval harness.
 
     python -m evals list
-    python -m evals run [--mode scripted|live] [--task ID ...] [--json out.json] [-v]
+    python -m evals run [--mode scripted|live] [--task ID ...] [--json out.json] [--judge-model M] [-v]
+    python -m evals compare before.json after.json
     python -m evals serve [--host 127.0.0.1] [--port 8421]
 
 `run` exits 1 if any task fails or errors, so it can gate CI.
@@ -52,16 +53,51 @@ def _cmd_run(args) -> int:
                     for line in c["detail"].splitlines()[:6]:
                         print(f"             {line}")
 
-    results = run_suite(args.task or None, mode=args.mode, model=args.model, on_result=show)
+    results = run_suite(args.task or None, mode=args.mode, model=args.model, on_result=show,
+                        judge_model=args.judge_model)
     summary = summarize(results)
     rate = "n/a" if summary["pass_rate"] is None else f"{summary['pass_rate']:.0%}"
-    print(f"\n{summary['passed']}/{summary['ran']} passed ({rate}), {summary['skipped']} skipped, "
+    judge = f", judge mean {summary['judge_mean']}/5" if summary.get("judge_mean") is not None else ""
+    print(f"\n{summary['passed']}/{summary['ran']} passed ({rate}){judge}, {summary['skipped']} skipped, "
           f"{summary['input_tokens'] + summary['output_tokens']} tokens, {summary['duration_s']}s")
+    for cat, c in sorted(summary.get("by_category", {}).items()):
+        print(f"  {cat:<12} {c['passed']}/{c['ran']}")
     if args.json:
         with open(args.json, "w", encoding="utf-8") as f:
             json.dump({"mode": args.mode, "summary": summary, "results": results}, f, indent=2)
         print(f"wrote {args.json}")
     return 1 if summary["failed"] or summary["errors"] else 0
+
+
+def compare(before: dict, after: dict) -> str:
+    """Side-by-side of two saved runs (from `run --json`): overall numbers and per-task changes."""
+    sa, sb = before["summary"], after["summary"]
+
+    def fmt(v, pct=False):
+        return "n/a" if v is None else (f"{v:.0%}" if pct else str(v))
+
+    rows = [("pass rate", fmt(sa.get("pass_rate"), True), fmt(sb.get("pass_rate"), True)),
+            ("passed", f"{sa['passed']}/{sa['ran']}", f"{sb['passed']}/{sb['ran']}"),
+            ("judge mean", fmt(sa.get("judge_mean")), fmt(sb.get("judge_mean"))),
+            ("tokens", str(sa["input_tokens"] + sa["output_tokens"]), str(sb["input_tokens"] + sb["output_tokens"])),
+            ("seconds", str(sa["duration_s"]), str(sb["duration_s"]))]
+    lines = [f"{'':<12} {'before':>12} {'after':>12}"] + [f"{n:<12} {a:>12} {b:>12}" for n, a, b in rows]
+    old = {r["task_id"]: r["status"] for r in before["results"]}
+    changes = [(r["task_id"], old.get(r["task_id"], "-"), r["status"]) for r in after["results"]
+               if old.get(r["task_id"]) != r["status"]]
+    if changes:
+        lines.append("\nChanged tasks:")
+        lines += [f"  {tid:<36} {a:>8} -> {b}" for tid, a, b in changes]
+    return "\n".join(lines)
+
+
+def _cmd_compare(args) -> int:
+    with open(args.before, encoding="utf-8") as f:
+        before = json.load(f)
+    with open(args.after, encoding="utf-8") as f:
+        after = json.load(f)
+    print(compare(before, after))
+    return 0
 
 
 def _cmd_serve(args) -> int:
@@ -83,7 +119,13 @@ def main(argv: list[str] | None = None) -> int:
     run.add_argument("--model", help="live mode: override the model")
     run.add_argument("--json", help="write full results (traces included) to this file")
     run.add_argument("-v", "--verbose", action="store_true", help="show check details for passing tasks too")
+    run.add_argument("--judge-model", help="live mode: model for llm_judge checks (default: the main model)")
     run.set_defaults(fn=_cmd_run)
+
+    cmp_ = sub.add_parser("compare", help="compare two saved runs (from run --json)")
+    cmp_.add_argument("before")
+    cmp_.add_argument("after")
+    cmp_.set_defaults(fn=_cmd_compare)
 
     serve = sub.add_parser("serve", help="start the dashboard and API")
     serve.add_argument("--host", default="127.0.0.1")

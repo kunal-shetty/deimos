@@ -16,11 +16,15 @@ from agent.permissions import Permissions
 from agent.snapshots import Snapshot, SnapshotError, WorkspaceSnapshots
 from agent.subagent import DelegateTool, FileClaims, run_subagents
 from agent.test_quality import analyze_file, gaming_message, is_test_file
+from agent.tracing import Tracer
+from memory.procedural import get_store as get_procedures
+from agent.untrusted import SYSTEM_RULE as UNTRUSTED_RULE, is_untrusted, source_of, wrap as wrap_untrusted
 from agent.verify import detect_commands, detect_lint_commands, failure_message, needs_verification
 from agent.planner import Planner, StepStatus, AnalysisResult
 from llm.client import LLMClient
 from settings import load_settings
 from tools.base import FileChange
+from tools.code_mode import RunToolScriptTool
 from tools.registry import ToolRegistry
 from ui.terminal import TerminalUI
 from memory.manager import MemoryManager
@@ -72,6 +76,8 @@ class Agent:
         self._turn_label = ""
         self._quality_flagged = self._quality_warned = False
         self.on_iteration = None  # callback after each model step (background jobs)
+        self._turn_failures: list[str] = []
+        self._gave_up = False
         self.hooks = HookRunner(ui)
         self.claims: FileClaims | None = None  # set while sub-agents are running
         self._turn_edits: set[str] = set()     # files edited this turn (hooks)
@@ -80,6 +86,7 @@ class Agent:
         self._verify_attempts = self._stop_retries = 0
         self.tools.register(DelegateTool(self))
         self.tools.register(BestOfNTool(self))
+        self.tools.register(RunToolScriptTool(self))
 
         self._pending_plan = None  # Plan awaiting confirmation
         self._pending_task = None  # the original task text, replayed on confirm
@@ -88,8 +95,12 @@ class Agent:
         self._clarification_questions = []
         self._clarification_task = None
 
+        settings = load_settings()
+        self.tracer = Tracer(enabled=bool((settings.get("tracing") or {}).get("enabled", True)))
         memory_block = memory.build_memory_context()
         enriched_system = system_prompt
+        if (settings.get("untrusted") or {}).get("wrap", True):
+            enriched_system += f"\n\n{UNTRUSTED_RULE}"
         if memory_block:
             enriched_system += f"\n\n{memory_block}"
             ui.memory_loaded()
@@ -207,7 +218,13 @@ class Agent:
             recalled = self.memory.recall(user_input)
         except Exception:
             recalled = None
-        for block in (self._git_context(), recalled):
+        procedures = None
+        if (load_settings().get("memory") or {}).get("procedural", True):
+            try:
+                procedures = get_procedures().recall_block(user_input, os.getcwd())
+            except Exception:
+                procedures = None
+        for block in (self._git_context(), recalled, procedures):
             if isinstance(block, str) and block.strip():
                 notes.append(block)
         if not notes:
@@ -230,6 +247,15 @@ class Agent:
         ))
 
     def run(self, user_input: str):
+        conversation = getattr(self.memory, "conversation_id", None)
+        with self.tracer.span("invoke_agent deimos", gen_ai__operation__name="invoke_agent",
+                              gen_ai__agent__name="deimos",
+                              gen_ai__conversation__id=conversation if isinstance(conversation, str) else None,
+                              gen_ai__request__model=getattr(self.llm, "model", None),
+                              deimos__request=user_input[:300]):
+            return self._run(user_input)
+
+    def _run(self, user_input: str):
         start_time = time.time()
         start_in = self.llm.total_input_tokens
         start_out = self.llm.total_output_tokens
@@ -242,6 +268,8 @@ class Agent:
         self._rolled_back = False
         self._quality_flagged = self._quality_warned = False
         self._turn_label = user_input
+        self._turn_failures: list[str] = []   # problems hit this turn (procedural memory)
+        self._gave_up = False
         self.memory.detect_and_inject_project(user_input, self.ctx)
         self.ctx.add_user(self._turn_message(user_input))
         self.memory.save_message("user", user_input)
@@ -307,6 +335,7 @@ class Agent:
                     self._iteration_done()
                     continue
                 self._iteration_done()
+                self._maybe_learn(user_input, text)
                 self.ui.turn_end({
                     "turns": iterations,
                     "input_tokens": self.llm.total_input_tokens - start_in,
@@ -346,6 +375,8 @@ class Agent:
 
                     retries += 1
 
+                if result.startswith(("Error", "[exit")):
+                    self._turn_failures.append(f"{call['name']} failed: " + "\n".join(result.splitlines()[-12:]))
                 self.ui.tool_result(result)
                 self.ctx.add_tool_result(call["id"], result)
                 self.memory.save_message("tool", {
@@ -358,6 +389,19 @@ class Agent:
 
     def _execute_tool(self, name: str, inputs: dict, ui=None, owner: str | None = None,
                       isolated: bool = False) -> str:
+        with self.tracer.span(f"execute_tool {name}", gen_ai__operation__name="execute_tool",
+                              gen_ai__tool__name=name, gen_ai__tool__type="function",
+                              deimos__subagent=owner) as span:
+            result = self._execute_tool_inner(name, inputs, ui, owner, isolated)
+            outcome = ("denied" if result.startswith(("Denied", "User declined"))
+                       else "error" if result.startswith(("Error", "[exit")) else "ok")
+            span.set(deimos__tool__outcome=outcome, deimos__tool__result_chars=len(result))
+            if outcome == "error":
+                span.fail(result.splitlines()[0][:200] if result else "error")
+            return result
+
+    def _execute_tool_inner(self, name: str, inputs: dict, ui=None, owner: str | None = None,
+                            isolated: bool = False) -> str:
         """
         Run one tool call through the permission gate and hooks. Edit tools
         show their diff (asking first unless the mode allows edits) and the
@@ -417,7 +461,28 @@ class Agent:
             notes += [r for r in self.hooks.run("post_edit", name, inputs, files=paths, result=result) if r.failed]
         for note in notes:
             result += f"\n\n[{note.hook.command} reported a problem] {note.describe()}"
+        if succeeded and (load_settings().get("untrusted") or {}).get("wrap", True):
+            result = wrap_untrusted(name, result, source_of(name, inputs), mark=is_untrusted(tool))
         return result
+
+    def _maybe_learn(self, request: str, final_text: str):
+        """After a turn that hit problems and still finished, save any reusable how-to (background)."""
+        if not self._turn_failures or self._gave_up:
+            return
+        if not (load_settings().get("memory") or {}).get("procedural", True):
+            return
+        from llm.client import LLMClient
+        try:
+            from llm.anthropic_client import AnthropicClient
+        except Exception:  # the SDK is optional at import time
+            AnthropicClient = LLMClient
+        if isinstance(self.llm, (LLMClient, AnthropicClient)):
+            from llm.client import fast_llm
+            side = fast_llm  # a factory: the client is created on the background thread
+        else:
+            side = self.llm   # scripted or wrapped clients (evals, tests) answer side jobs themselves
+        files = sorted(_display_path(p) for p in self._turn_edits)
+        get_procedures().learn_async(side, request, list(self._turn_failures), files, final_text, os.getcwd())
 
     def _iteration_done(self):
         """Called after every model step: background jobs persist the conversation here."""
@@ -532,6 +597,7 @@ class Agent:
                     )
             self.ui.error(f"Checks still failing after {max_attempts} attempts; stopping here.")
             self._unverified.clear()
+            self._gave_up = True
             return None
         commands = self.hooks.verify_commands()
         if not commands:  # nothing configured: tests, plus configured linters/type checkers
@@ -555,6 +621,7 @@ class Agent:
                 return None
             if result.startswith(("[exit", "Error")):
                 self._verify_attempts += 1
+                self._turn_failures.append(f"check `{command}` failed: " + "\n".join(result.splitlines()[-15:]))
                 return failure_message(command, result, self._verify_attempts, max_attempts)
         self._unverified.clear()
         self.ui.success(f"Checks passed: {', '.join(commands)}")
@@ -598,6 +665,22 @@ class Agent:
         self.ui.info("Older messages summarized and archived to memory.")
 
     def _stream_or_complete(self) -> dict:
+        llm = self.llm
+        before = (llm.total_input_tokens, llm.total_output_tokens, getattr(llm, "total_cached_tokens", 0))
+        provider = getattr(getattr(llm, "provider", None), "name", None)
+        with self.tracer.span(f"chat {getattr(llm, 'model', '')}", kind=3, gen_ai__operation__name="chat",
+                              gen_ai__provider__name=provider if isinstance(provider, str) else None,
+                              gen_ai__request__model=getattr(llm, "model", None)) as span:
+            response = self._stream_or_complete_inner()
+            span.set(gen_ai__usage__input_tokens=llm.total_input_tokens - before[0],
+                     gen_ai__usage__output_tokens=llm.total_output_tokens - before[1],
+                     gen_ai__usage__cache_read__input_tokens=(getattr(llm, "total_cached_tokens", 0) or 0) - (before[2] or 0),
+                     gen_ai__response__model=getattr(llm, "last_model", None) or getattr(llm, "model", None),
+                     gen_ai__response__finish_reasons=[response.get("stop_reason") or "unknown"],
+                     deimos__tool_calls=len(response.get("tool_calls") or []))
+            return response
+
+    def _stream_or_complete_inner(self) -> dict:
         self._streamed = False
         stream_started = False
 
@@ -611,7 +694,7 @@ class Agent:
         try:
             response = self.llm.complete_stream(
                 system=self.ctx.system_prompt, messages=self.ctx.messages,
-                tools=self.tools.all_schemas(), on_chunk=on_chunk,
+                tools=self.tools.active_schemas(), on_chunk=on_chunk,
             )
             if stream_started:
                 self._streamed = True
@@ -621,7 +704,7 @@ class Agent:
             try:
                 response = self.llm.complete_stream(
                     system=self.ctx.system_prompt, messages=self.ctx.messages,
-                    tools=self.tools.all_schemas(), on_chunk=on_chunk,
+                    tools=self.tools.active_schemas(), on_chunk=on_chunk,
                 )
                 if stream_started:
                     self._streamed = True
@@ -629,7 +712,7 @@ class Agent:
             except Exception:
                 return self.llm.complete(
                     system=self.ctx.system_prompt, messages=self.ctx.messages,
-                    tools=self.tools.all_schemas(),
+                    tools=self.tools.active_schemas(),
                 )
 
     def shutdown(self):
@@ -645,6 +728,7 @@ class Agent:
     def reset(self):
         self.ctx.reset()
         self.reload_instructions()
+        self.pending_spec = None
         self._pending_plan = None
         self._pending_task = None
         self.active_plan = None

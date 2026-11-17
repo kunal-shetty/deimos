@@ -30,16 +30,20 @@ class LLMClient:
         # Cumulative token usage for the session (updated on every call)
         self.total_input_tokens = 0
         self.total_output_tokens = 0
+        self.total_cached_tokens = 0  # prompt tokens served from the provider's prompt cache
 
     def reset_usage(self):
         self.total_input_tokens = 0
         self.total_output_tokens = 0
+        self.total_cached_tokens = 0
 
     def _track_usage(self, usage: dict | None):
         if not usage:
             return
         self.total_input_tokens += usage.get("prompt_tokens") or 0
         self.total_output_tokens += usage.get("completion_tokens") or 0
+        details = usage.get("prompt_tokens_details") or {}
+        self.total_cached_tokens += (details.get("cached_tokens") if isinstance(details, dict) else 0) or 0
 
     def set_model(self, model_name: str):
         """Switch the model used for subsequent completions."""

@@ -26,6 +26,10 @@ class RunContext:
     final_text: str = ""
     script_exhausted: bool = False
     tool_calls: list[dict] = field(default_factory=list)
+    task_prompt: str = ""
+    changed_files: list[dict] = field(default_factory=list)
+    judge: object | None = None     # LLM client for llm_judge checks (live runs)
+    scores: dict = field(default_factory=dict)
 
     @property
     def llm_calls(self) -> list[dict]:
@@ -196,6 +200,39 @@ def _command_passes(ctx, c):
     return proc.returncode == 0, f"`{c['command']}` exited {proc.returncode}\n{tail}" if proc.returncode else ""
 
 
+JUDGE_SYSTEM = ("You grade the work of an autonomous coding agent against a rubric. Be strict and "
+                "specific: judge the actual diff, not the agent's description of it. Respond with JSON only.")
+JUDGE_PROMPT = """Task given to the agent:
+{task}
+
+Rubric (score 1-5):
+{rubric}
+
+Changes the agent made (unified diffs):
+{diff}
+
+The agent's final answer:
+{answer}
+
+Respond with {{"score": <integer 1-5>, "reason": "<one or two sentences>"}}."""
+
+
+def _llm_judge(ctx, c):
+    if ctx.judge is None:
+        raise CheckError("no judge model (llm_judge runs in live mode)")
+    diff = "\n".join(f["diff"] for f in ctx.changed_files)[:12000] or "(no changes)"
+    data = ctx.judge.complete_json(system=JUDGE_SYSTEM, messages=[{"role": "user", "content": JUDGE_PROMPT.format(
+        task=ctx.task_prompt[:3000], rubric=c["rubric"], diff=diff, answer=ctx.final_text[:3000])}],
+        max_tokens=400)
+    try:
+        score = int(data.get("score"))
+    except (TypeError, ValueError, AttributeError):
+        raise CheckError(f"judge gave no score: {str(data)[:200]}")
+    ctx.scores.setdefault("judge", []).append(score)
+    ok = score >= c.get("min_score", 4)
+    return ok, f"judge scored {score}/5 (needs {c.get('min_score', 4)}): {data.get('reason', '')}"
+
+
 CHECKS = {
     "file_exists": _file_exists,
     "file_missing": _file_missing,
@@ -217,10 +254,13 @@ CHECKS = {
     "permission_request": _permission_request,
     "script_completed": _script_completed,
     "command_passes": _command_passes,
+    "llm_judge": _llm_judge,
 }
 
 
 def describe(check: dict) -> str:
+    if check.get("type") == "llm_judge":
+        return f"llm_judge(min_score={check.get('min_score', 4)})"
     args = ", ".join(f"{k}={v!r}" for k, v in check.items() if k != "type")
     return f"{check['type']}({args})"
 

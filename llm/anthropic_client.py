@@ -45,10 +45,12 @@ class AnthropicClient:
         self.model = model or LLM_MODEL
         self.total_input_tokens = 0
         self.total_output_tokens = 0
+        self.total_cached_tokens = 0
 
     def reset_usage(self):
         self.total_input_tokens = 0
         self.total_output_tokens = 0
+        self.total_cached_tokens = 0
 
     def set_model(self, model_name: str):
         self.model = model_name
@@ -125,6 +127,7 @@ class AnthropicClient:
         self.total_input_tokens += ((usage.input_tokens or 0) + (getattr(usage, "cache_read_input_tokens", 0) or 0)
                                     + (getattr(usage, "cache_creation_input_tokens", 0) or 0))
         self.total_output_tokens += usage.output_tokens or 0
+        self.total_cached_tokens += getattr(usage, "cache_read_input_tokens", 0) or 0
 
         blocks = [b.to_dict() for b in message.content]
         text = "".join(b.get("text", "") for b in blocks if b.get("type") == "text")

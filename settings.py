@@ -32,7 +32,7 @@ DEFAULTS = {
     "routing": {"enabled": False},   # cheap model for simple steps (llm/router.py)
     "tracing": {"enabled": True},    # OpenTelemetry GenAI spans under .deimos/traces
     "untrusted": {"wrap": True},     # mark file/web content as data, not instructions
-    "memory": {"procedural": True, "consolidate_on_exit": True},
+    "memory": {"procedural": True, "consolidate": True},  # learn how-tos; tidy memory between sessions
 }
 
 _cache: dict[str, dict] = {}

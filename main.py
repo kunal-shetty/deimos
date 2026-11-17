@@ -8,6 +8,10 @@ Usage:
   deimos login | logout | whoami                   your Deimos account (keeps memory across sessions)
   deimos update                                    update to the latest version
   deimos dashboard [--port PORT]                   launch the local web dashboard
+  deimos bg [--pr] "<task>"                        run a task in the background on its own branch
+  deimos jobs [show ID | resume ID|--all]          list, inspect or resume background jobs
+  deimos a2a [--port PORT]                         serve this repo to other agents over A2A
+  deimos consolidate                               tidy learned memory now
 
 Type / in the prompt to see all available in-session commands.
 """
@@ -33,7 +37,8 @@ from memory.null import NullMemory
 from commands import build_registry, AppState
 
 REPO_ZIP = "https://github.com/kunal-shetty/deimos/archive/refs/heads/main.zip"
-SUBCOMMANDS = ("assemble", "dashboard", "update", "setup", "login", "logout", "whoami")
+SUBCOMMANDS = ("assemble", "dashboard", "update", "setup", "login", "logout", "whoami",
+               "bg", "jobs", "job-run", "a2a", "consolidate")
 
 
 def load_system_prompt() -> str:
@@ -77,7 +82,60 @@ def parse_args(argv: list[str] | None = None):
     subparsers.add_parser("logout", help="Sign out of your Deimos account")
     subparsers.add_parser("whoami", help="Show which account is signed in")
 
+    bg = subparsers.add_parser("bg", help="Run a task in the background on its own git branch")
+    bg.add_argument("task", nargs="+")
+    bg.add_argument("--pr", action="store_true", help="Push the branch and open a pull request when done")
+    bg.add_argument("--mode", choices=MODES, default="auto", help="Permission mode for the job (default: auto)")
+    jobs = subparsers.add_parser("jobs", help="List, show or resume background jobs")
+    jobs.add_argument("action", nargs="?", choices=("list", "show", "resume"), default="list")
+    jobs.add_argument("id", nargs="?")
+    run = subparsers.add_parser("job-run", help="(internal) run a queued background job")
+    run.add_argument("id")
+    a2a = subparsers.add_parser("a2a", help="Serve this repository to other agents over the A2A protocol")
+    a2a.add_argument("--port", type=int, default=8421)
+    subparsers.add_parser("consolidate", help="Tidy learned memory: merge, condense and forget procedures")
+
     return parser.parse_args(argv)
+
+
+def run_job_command(args) -> int:
+    """`deimos bg`, `deimos jobs`, `deimos job-run`, `deimos a2a`, `deimos consolidate`."""
+    from agent import jobs
+    if args.command == "bg":
+        try:
+            job = jobs.submit(" ".join(args.task), open_pr=args.pr, mode=args.mode)
+        except RuntimeError as e:
+            print(f"Can't start a background job: {e}")
+            return 1
+        print(f"Started job {job.id} on branch {job.branch}. Check on it with: deimos jobs show {job.id}")
+        return 0
+    if args.command == "jobs":
+        if args.action == "show" and args.id:
+            print(jobs.cli_show(args.id))
+        elif args.action == "resume":
+            print(jobs.cli_resume(args.id or "--all"))
+        else:
+            print(jobs.cli_list())
+        return 0
+    if args.command == "job-run":
+        job = jobs.run_job(args.id)
+        return 0 if job and job.status == "done" else 1
+    if args.command == "a2a":
+        from web.a2a import serve
+        serve(port=args.port)
+        return 0
+    if args.command == "consolidate":
+        from memory.consolidate import consolidate
+        try:
+            from llm.client import fast_llm
+            llm = fast_llm()
+        except Exception:
+            llm = None
+        r = consolidate(llm=llm)
+        print(f"Procedures: {r['before']} -> {r['after']} (merged {r['merged']}, condensed {r['condensed']}, "
+              f"forgot {r['forgotten']}).")
+        return 0
+    return 2
 
 
 def run_update():
@@ -190,6 +248,22 @@ def run_dashboard(port: int):
     uvicorn.run("web.dashboard:app", host=DASHBOARD_HOST, port=port)
 
 
+def _start_background_services(ui, tools):
+    """Connect configured MCP servers and run between-session memory consolidation."""
+    from tools.mcp_client import connect_all, load_server_configs
+    if load_server_configs():
+        for name, status in connect_all(tools).items():
+            if not status.startswith("connected"):
+                ui.error(f"MCP server {name}: {status}")
+    if (load_settings().get("memory") or {}).get("consolidate", True):
+        from memory.consolidate import consolidate_in_background
+        try:
+            from llm.client import fast_llm
+            consolidate_in_background(llm=fast_llm())
+        except Exception:
+            consolidate_in_background(llm=None)
+
+
 def build_agent(ui, llm, tools, system_prompt, plan_mode, user_id, permissions, resume_id=None) -> Agent:
     memory = open_memory(ui, user_id, resume_id)
     return Agent(ui=ui, llm=llm, tools=tools, system_prompt=system_prompt, memory=memory,
@@ -221,6 +295,8 @@ def main():
         sys.exit(0 if run_setup() else 1)
     if args.command in ("login", "logout", "whoami"):
         sys.exit(run_account_command(args))
+    if args.command in ("bg", "jobs", "job-run", "a2a", "consolidate"):
+        sys.exit(run_job_command(args))
 
     from ui.terminal import stdin_is_terminal
     if not LLM_API_KEY:
@@ -252,12 +328,14 @@ def main():
     registry = build_registry()
 
     try:
-        llm = create_client()
+        from llm.router import maybe_route
+        llm = maybe_route(create_client())
         tools = ToolRegistry()
         system_prompt = load_system_prompt()
     except Exception as e:
         ui.error(f"Failed to initialize Deimos: {e}")
         sys.exit(1)
+    _start_background_services(ui, tools)
 
     ui.print_logo()
     ui.print_workdir(os.getcwd(), model=f"{llm.model} ({get_provider(LLM_PROVIDER).label})",
