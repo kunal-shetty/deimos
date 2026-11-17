@@ -154,6 +154,25 @@ class Guardrails:
     def __init__(self, rules: list[Rule] | None = None, root: str | None = None, include_builtin: bool = True):
         self.root = os.path.abspath(root or os.getcwd())
         self.rules = (list(BUILTIN_RULES) if include_builtin else []) + list(rules or [])
+        self._aliases: set[str] = set()  # sub-agent worktrees: copies of the project
+
+    def add_alias(self, path: str):
+        """Treat another directory (a worktree) as the project: same rules, not "outside"."""
+        self._aliases.add(os.path.abspath(path))
+
+    def remove_alias(self, path: str):
+        self._aliases.discard(os.path.abspath(path))
+
+    def _to_project(self, path: str) -> str:
+        full = os.path.abspath(os.path.join(self.root, path))
+        for alias in self._aliases:
+            try:
+                rel = os.path.relpath(full, alias)
+            except ValueError:
+                continue
+            if rel == "." or not rel.startswith(".."):
+                return os.path.join(self.root, rel)
+        return path
 
     @classmethod
     def from_settings(cls, cwd: str | None = None) -> "Guardrails":
@@ -171,6 +190,8 @@ class Guardrails:
             value = inputs.get(key)
             if isinstance(value, str) and value and value not in paths:
                 paths.append(value)
+        if self._aliases:
+            paths = [self._to_project(p) for p in paths]
         best: Decision = Decision(None)
         for rule in self.rules:
             if rule.matches(tool_name, command, paths, self.root, tool_kind):

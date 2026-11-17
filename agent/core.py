@@ -7,6 +7,7 @@ import time
 
 import requests
 from config import MAX_ITERATIONS, DASHBOARD_HOST, DASHBOARD_PORT
+from agent.best_of_n import BestOfNTool
 from agent.checkpoints import CheckpointStore
 from agent.context import Context
 from agent.hooks import HookRunner
@@ -14,7 +15,8 @@ from agent.instructions import load_instructions
 from agent.permissions import Permissions
 from agent.snapshots import Snapshot, SnapshotError, WorkspaceSnapshots
 from agent.subagent import DelegateTool, FileClaims, run_subagents
-from agent.verify import detect_commands, failure_message, needs_verification
+from agent.test_quality import analyze_file, gaming_message, is_test_file
+from agent.verify import detect_commands, detect_lint_commands, failure_message, needs_verification
 from agent.planner import Planner, StepStatus, AnalysisResult
 from llm.client import LLMClient
 from settings import load_settings
@@ -68,6 +70,8 @@ class Agent:
         self._turn_snapshot: Snapshot | None = None
         self._rolled_back = False
         self._turn_label = ""
+        self._quality_flagged = self._quality_warned = False
+        self.on_iteration = None  # callback after each model step (background jobs)
         self.hooks = HookRunner(ui)
         self.claims: FileClaims | None = None  # set while sub-agents are running
         self._turn_edits: set[str] = set()     # files edited this turn (hooks)
@@ -75,6 +79,7 @@ class Agent:
         self._edits_lock = threading.Lock()
         self._verify_attempts = self._stop_retries = 0
         self.tools.register(DelegateTool(self))
+        self.tools.register(BestOfNTool(self))
 
         self._pending_plan = None  # Plan awaiting confirmation
         self._pending_task = None  # the original task text, replayed on confirm
@@ -235,6 +240,7 @@ class Agent:
         self._verify_attempts = self._stop_retries = 0
         self._turn_snapshot = None
         self._rolled_back = False
+        self._quality_flagged = self._quality_warned = False
         self._turn_label = user_input
         self.memory.detect_and_inject_project(user_input, self.ctx)
         self.ctx.add_user(self._turn_message(user_input))
@@ -298,7 +304,9 @@ class Agent:
                 follow_up = self._before_finishing(user_input)
                 if follow_up:
                     self.ctx.add_user(follow_up)
+                    self._iteration_done()
                     continue
+                self._iteration_done()
                 self.ui.turn_end({
                     "turns": iterations,
                     "input_tokens": self.llm.total_input_tokens - start_in,
@@ -343,16 +351,20 @@ class Agent:
                 self.memory.save_message("tool", {
                     "tool_call_id": call["id"], "name": call["name"], "content": result,
                 })
+            self._iteration_done()
 
 
         self.ui.error(f"Reached max iterations ({MAX_ITERATIONS}). Stopping.")
 
-    def _execute_tool(self, name: str, inputs: dict, ui=None, owner: str | None = None) -> str:
+    def _execute_tool(self, name: str, inputs: dict, ui=None, owner: str | None = None,
+                      isolated: bool = False) -> str:
         """
         Run one tool call through the permission gate and hooks. Edit tools
         show their diff (asking first unless the mode allows edits) and the
         files they touch are checkpointed so /undo can restore them.
-        `ui` and `owner` are set when a sub-agent makes the call.
+        `ui` and `owner` are set when a sub-agent makes the call; `isolated`
+        when it works in its own worktree (no main-tree snapshots or edit
+        tracking: its changes are merged back as a patch).
         """
         ui = ui or self.ui
         tool = self.tools.get(name)
@@ -382,12 +394,12 @@ class Agent:
         if blocked:
             return f"Denied: a pre_tool hook blocked this call. {blocked[0].describe()}"
 
-        if tool.kind == "edit":
+        if tool.kind == "edit" and not isolated:
             try:
                 self.checkpoints.snapshot(paths)
             except OSError as e:
                 return f"Error: could not checkpoint files before editing ({e}); edit not applied."
-        if tool.kind in ("edit", "exec"):
+        if tool.kind in ("edit", "exec") and not isolated:
             self._snapshot_before(name, inputs, every_call=tool.kind == "exec")
 
         ui.tool_running(name)
@@ -398,7 +410,7 @@ class Agent:
 
         succeeded = not result.startswith(("Error", "[exit"))
         notes = [r for r in self.hooks.run("post_tool", name, inputs, files=paths, result=result) if r.failed]
-        if tool.kind == "edit" and succeeded:
+        if tool.kind == "edit" and succeeded and not isolated:
             with self._edits_lock:
                 self._turn_edits.update(os.path.abspath(p) for p in paths)
                 self._unverified.update(os.path.abspath(p) for p in paths)
@@ -406,6 +418,14 @@ class Agent:
         for note in notes:
             result += f"\n\n[{note.hook.command} reported a problem] {note.describe()}"
         return result
+
+    def _iteration_done(self):
+        """Called after every model step: background jobs persist the conversation here."""
+        if self.on_iteration:
+            try:
+                self.on_iteration()
+            except Exception as e:
+                self.ui.error(f"Could not save progress: {e}")
 
     def _snapshot_before(self, name: str, inputs: dict, every_call: bool):
         """
@@ -474,6 +494,18 @@ class Agent:
                 return ("[System: an on_stop hook failed:\n" + "\n\n".join(r.describe() for r in failed)
                         + "\nFix the problem, then finish your answer.]")
 
+        if settings.get("test_quality", True):
+            findings = [f for p in sorted(self._turn_edits) if is_test_file(p)
+                        for f in analyze_file(p, self.checkpoints.original(p))]
+            if findings and not self._quality_flagged:
+                self._quality_flagged = True
+                self.ui.info(f"{len(findings)} test problem(s) look like test gaming; asking Deimos to fix them.")
+                return gaming_message(findings)
+            if findings and not self._quality_warned:
+                self._quality_warned = True
+                self.ui.info("Some edited tests may still not check real behaviour: "
+                             + "; ".join(str(f) for f in findings[:3]))
+
         if not settings.get("enabled", True) or not self._unverified:
             return None
         if self._verify_attempts >= max_attempts:
@@ -501,7 +533,11 @@ class Agent:
             self.ui.error(f"Checks still failing after {max_attempts} attempts; stopping here.")
             self._unverified.clear()
             return None
-        commands = self.hooks.verify_commands() or detect_commands()
+        commands = self.hooks.verify_commands()
+        if not commands:  # nothing configured: tests, plus configured linters/type checkers
+            commands = detect_commands()
+            if settings.get("lint", True):
+                commands += [c for c in detect_lint_commands() if c not in commands]
         if not commands:
             return None
         files = sorted(_display_path(p) for p in self._unverified)

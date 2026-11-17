@@ -89,6 +89,18 @@ class CheckpointStore:
             self._write_manifest(cp)
         self._prune()
 
+    def original(self, path: str) -> str | None:
+        """Text of `path` before the current turn first changed it (None if it didn't exist or isn't tracked)."""
+        cp = self._current
+        entry = cp.files.get(os.path.abspath(path)) if cp else None
+        if not entry or not entry.get("existed") or not entry.get("backup"):
+            return None
+        try:
+            with open(os.path.join(self._dir(cp.id), entry["backup"]), encoding="utf-8") as f:
+                return f.read()
+        except (OSError, UnicodeDecodeError):
+            return None
+
     # ── Listing and undo ─────────────────────────────────────────────────────
 
     def list(self) -> list[Checkpoint]:

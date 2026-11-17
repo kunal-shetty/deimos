@@ -26,13 +26,14 @@ class SandboxRunTool(BaseTool):
         "required": ["command"],
     }
 
-    def backend(self):
+    def backend(self, cwd: str | None = None):
         from sandbox import get_backend
-        return get_backend()
+        return get_backend(cwd)
 
-    def run(self, command: str, timeout: int | None = None) -> str:
+    def run(self, command: str, timeout: int | None = None, cwd: str | None = None) -> str:
+        # `cwd` is not in the schema: it's set for sub-agents working in a worktree
         try:
-            backend = self.backend()
+            backend = self.backend(cwd)
             return backend.run(command, timeout=timeout).to_text()
         except Exception as e:
             return f"Error: sandbox failed: {e}"

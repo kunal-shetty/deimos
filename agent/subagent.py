@@ -13,6 +13,7 @@ to leave it alone, so parallel edits never collide.
 
 from __future__ import annotations
 
+import os
 import queue
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -34,12 +35,21 @@ SUBAGENT_PROMPT = (
 )
 
 
+WORKTREE_PROMPT = (
+    "## Your workspace\n"
+    "You are working in your own git worktree, a private copy of the project at {path}. "
+    "Relative paths and commands resolve there, and nobody else is editing it. When you "
+    "finish, your changes are merged back into the main project automatically; don't commit."
+)
+
+
 @dataclass
 class SubAgentReport:
     label: str
     task: str
     summary: str
     ok: bool = True
+    worktree: object | None = None  # agent.worktree.Worktree when isolated
 
 
 class FileClaims:
@@ -141,54 +151,111 @@ class SubAgentUI:
         pass
 
 
+ORCHESTRATION_TOOLS = {"delegate", "best_of_n"}
+
+
 class SubAgent:
-    def __init__(self, parent, label: str, task: str, ui: SubAgentUI, stop: threading.Event, llm):
+    def __init__(self, parent, label: str, task: str, ui: SubAgentUI, stop: threading.Event, llm,
+                 worktree=None):
         self.parent = parent
         self.label = label
         self.task = task
         self.ui = ui
         self.stop = stop
         self.llm = llm
+        self.worktree = worktree
+
+    def _report(self, summary: str, ok: bool = True) -> SubAgentReport:
+        return SubAgentReport(self.label, self.task, summary, ok=ok, worktree=self.worktree)
 
     def run(self) -> SubAgentReport:
-        ctx = Context(self.parent.ctx.system_prompt + "\n\n" + SUBAGENT_PROMPT)
+        from agent.worktree import WORKTREE_UNSAFE_TOOLS
+
+        prompt = self.parent.ctx.system_prompt + "\n\n" + SUBAGENT_PROMPT
+        blocked = set(ORCHESTRATION_TOOLS)
+        if self.worktree is not None:
+            prompt += "\n\n" + WORKTREE_PROMPT.format(path=self.worktree.path)
+            blocked |= WORKTREE_UNSAFE_TOOLS
+        ctx = Context(prompt)
         ctx.add_user(self.task)
-        schemas = [s for s in self.parent.tools.all_schemas() if s["name"] != DelegateTool.name]
+        schemas = [s for s in self.parent.tools.all_schemas() if s["name"] not in blocked]
         last_text = ""
         try:
             for _ in range(MAX_SUB_ITERATIONS):
                 if self.stop.is_set():
-                    return SubAgentReport(self.label, self.task, "Stopped before finishing. " + last_text, ok=False)
+                    return self._report("Stopped before finishing. " + last_text, ok=False)
                 ctx.truncate(limit_tokens=SUB_CONTEXT_TOKENS)
                 response = self.llm.complete(system=ctx.system_prompt, messages=ctx.messages, tools=schemas)
                 ctx.add_assistant(response["raw_content"])
                 last_text = response["text"] or last_text
                 if not response["tool_calls"]:
-                    return SubAgentReport(self.label, self.task, last_text.strip() or "(no report)")
+                    return self._report(last_text.strip() or "(no report)")
                 for call in response["tool_calls"]:
                     self.ui.tool_call(call["name"], call["inputs"])
-                    result = self.parent._execute_tool(call["name"], call["inputs"], ui=self.ui, owner=self.label)
+                    if call["name"] in blocked:
+                        result = f"Error: {call['name']} isn't available to sub-agents."
+                    elif self.worktree is not None:
+                        result = self.parent._execute_tool(
+                            call["name"], self.worktree.rebase_inputs(call["name"], call["inputs"]),
+                            ui=self.ui, owner=self.label, isolated=True)
+                    else:
+                        result = self.parent._execute_tool(call["name"], call["inputs"], ui=self.ui, owner=self.label)
                     self.ui.tool_result(result)
                     ctx.add_tool_result(call["id"], result)
         except Exception as e:
-            return SubAgentReport(self.label, self.task, f"Failed: {e}. Last progress: {last_text}", ok=False)
-        return SubAgentReport(self.label, self.task,
-                              f"Stopped after {MAX_SUB_ITERATIONS} steps without finishing. Last progress: {last_text}",
-                              ok=False)
+            return self._report(f"Failed: {e}. Last progress: {last_text}", ok=False)
+        return self._report(f"Stopped after {MAX_SUB_ITERATIONS} steps without finishing. Last progress: {last_text}",
+                            ok=False)
 
 
-def run_subagents(parent, tasks: list[dict], max_parallel: int) -> list[SubAgentReport]:
-    """Run tasks in parallel sub-agents, serving their prompts on this (the main) thread."""
+def worktrees_available(parent=None) -> bool:
+    """Worktrees need a git repo with a commit, with Deimos running at its top directory."""
+    import os
+    from agent.worktree import repo_root
+    from settings import load_settings
+    if not load_settings()["subagents"].get("worktrees", True):
+        return False
+    root = repo_root()
+    return bool(root) and os.path.normcase(root) == os.path.normcase(os.path.abspath(os.getcwd()))
+
+
+def run_subagents(parent, tasks: list[dict], max_parallel: int, worktrees: bool | None = None,
+                  merge: bool = True) -> list[SubAgentReport]:
+    """
+    Run tasks in parallel sub-agents, serving their prompts on this (the main)
+    thread. With worktrees, each works in its own checkout; with merge, their
+    patches are applied to the main tree afterwards (otherwise the caller
+    gets the worktrees on the reports and must remove them).
+    """
     from llm.providers import create_client
+    from agent.worktree import Worktree, WorktreeError, capture_tree
 
     broker, stop, lock = PromptBroker(), threading.Event(), threading.Lock()
     labels = _labels(tasks)
     parent.claims = FileClaims()
     provider = getattr(getattr(parent.llm, "provider", None), "name", None)
     clients = [create_client(model=parent.llm.model, provider=provider) for _ in tasks]
+
+    if worktrees is None:
+        worktrees = worktrees_available(parent)
+    trees: list = [None] * len(tasks)
+    if worktrees:
+        import os
+        try:
+            base = capture_tree(os.getcwd())
+            trees = [Worktree.create(os.getcwd(), label, base=base) for label in labels]
+            for wt in trees:
+                parent.permissions.guardrails.add_alias(wt.path)
+        except (WorktreeError, OSError) as e:
+            for wt in trees:
+                if wt is not None:
+                    wt.remove()
+            trees = [None] * len(tasks)
+            parent.ui.info(f"Couldn't create worktrees ({e}); sub-agents will share the working tree.")
+
     agents = [
-        SubAgent(parent, label, str(t["task"]), SubAgentUI(parent.ui, label, broker, lock), stop, client)
-        for label, t, client in zip(labels, tasks, clients)
+        SubAgent(parent, label, str(t["task"]), SubAgentUI(parent.ui, label, broker, lock), stop, client, wt)
+        for label, t, client, wt in zip(labels, tasks, clients, trees)
     ]
     message = f"Running {len(agents)} sub-agent{'s' if len(agents) != 1 else ''}"
     parent.ui.thinking(message)
@@ -212,10 +279,41 @@ def run_subagents(parent, tasks: list[dict], max_parallel: int) -> list[SubAgent
     reports = []
     for agent, future in zip(agents, futures):
         if future.cancelled():
-            reports.append(SubAgentReport(agent.label, agent.task, "Cancelled before it started.", ok=False))
+            reports.append(agent._report("Cancelled before it started.", ok=False))
         else:
             reports.append(future.result())
+    if merge:
+        for report in reports:
+            merge_report(parent, report)
     return reports
+
+
+def merge_report(parent, report: SubAgentReport, apply: bool = True):
+    """Apply a worker's worktree patch to the main tree (if asked), then clean the worktree up."""
+    wt = report.worktree
+    if wt is None:
+        return
+    keep = False
+    if apply:
+        try:
+            ok, detail = wt.apply_to_main()
+        except Exception as e:
+            ok, detail = False, str(e)
+        if ok:
+            report.summary += f"\n\n[Merged from worktree: {detail}]"
+            changed = [os.path.join(wt.main_root, p) for p in wt.changed_files()]
+            with parent._edits_lock:
+                parent._turn_edits.update(changed)
+                parent._unverified.update(changed)
+        else:
+            keep = True
+            report.ok = False
+            report.summary += (f"\n\n[Could not merge this worker's changes: {detail}. They are left in "
+                               f"{wt.path} for you to inspect.]")
+    parent.permissions.guardrails.remove_alias(wt.path)
+    if not keep:
+        wt.remove()
+    report.worktree = None
 
 
 def _labels(tasks: list[dict]) -> list[str]:

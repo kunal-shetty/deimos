@@ -3,7 +3,10 @@ Verification: after a turn that edited files, run the project's checks and
 send failures back to the agent so it fixes them before finishing.
 
 Commands come from "verify.commands" in settings, or are detected from the
-project (pytest, npm test, cargo test, go test). Edits that only touch docs
+project (pytest, npm test, cargo test, go test), plus any linters and type
+checkers it has configured (ruff/flake8, mypy, npm lint/typecheck, tsc,
+clippy, go vet) when "verify.lint" is on. Edited test files are also checked
+for test gaming (agent/test_quality.py). Edits that only touch docs
 skip verification; otherwise a yes/no decision (Jev or the Groq fallback)
 judges whether the change could affect what the checks cover.
 """
@@ -47,6 +50,52 @@ def detect_commands(cwd: str | None = None) -> list[str]:
         commands.append("cargo test --quiet")
     if exists("go.mod"):
         commands.append("go test ./...")
+    return commands
+
+
+def detect_lint_commands(cwd: str | None = None) -> list[str]:
+    """Linters and type checkers the project has configured (and that are installed)."""
+    import shutil
+
+    root = os.path.abspath(cwd or os.getcwd())
+
+    def read(name):
+        try:
+            with open(os.path.join(root, name), encoding="utf-8") as f:
+                return f.read()
+        except OSError:
+            return ""
+
+    def exists(*names):
+        return any(os.path.exists(os.path.join(root, n)) for n in names)
+
+    pyproject = read("pyproject.toml")
+    setup_cfg = read("setup.cfg")
+    commands = []
+    if (exists("ruff.toml", ".ruff.toml") or "[tool.ruff" in pyproject) and shutil.which("ruff"):
+        commands.append("ruff check .")
+    elif (exists(".flake8") or "[flake8]" in setup_cfg) and shutil.which("flake8"):
+        commands.append("flake8")
+    if (exists("mypy.ini", ".mypy.ini") or "[tool.mypy" in pyproject or "[mypy]" in setup_cfg) and shutil.which("mypy"):
+        commands.append("mypy .")
+    if exists("package.json"):
+        try:
+            scripts = json.loads(read("package.json")).get("scripts") or {}
+        except ValueError:
+            scripts = {}
+        if "lint" in scripts:
+            commands.append("npm run lint --silent")
+        for name in ("typecheck", "type-check", "tsc"):
+            if name in scripts:
+                commands.append(f"npm run {name} --silent")
+                break
+        else:
+            if exists("tsconfig.json") and exists(os.path.join("node_modules", ".bin", "tsc")):
+                commands.append("npx --no-install tsc --noEmit")
+    if exists("Cargo.toml") and shutil.which("cargo"):
+        commands.append("cargo clippy --quiet -- -D warnings")
+    if exists("go.mod") and shutil.which("go"):
+        commands.append("go vet ./...")
     return commands
 
 
