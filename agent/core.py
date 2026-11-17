@@ -12,6 +12,7 @@ from agent.context import Context
 from agent.hooks import HookRunner
 from agent.instructions import load_instructions
 from agent.permissions import Permissions
+from agent.snapshots import Snapshot, SnapshotError, WorkspaceSnapshots
 from agent.subagent import DelegateTool, FileClaims, run_subagents
 from agent.verify import detect_commands, failure_message, needs_verification
 from agent.planner import Planner, StepStatus, AnalysisResult
@@ -62,6 +63,11 @@ class Agent:
         self.planner = Planner(llm_client=llm)
         self.permissions = permissions or Permissions(ui, mode=load_settings()["permission_mode"])
         self.checkpoints = CheckpointStore()
+        self.snapshots = WorkspaceSnapshots()
+        self._snapshots_ok: bool | None = None  # checked lazily on first use
+        self._turn_snapshot: Snapshot | None = None
+        self._rolled_back = False
+        self._turn_label = ""
         self.hooks = HookRunner(ui)
         self.claims: FileClaims | None = None  # set while sub-agents are running
         self._turn_edits: set[str] = set()     # files edited this turn (hooks)
@@ -227,6 +233,9 @@ class Agent:
         self._turn_edits.clear()
         self._unverified.clear()
         self._verify_attempts = self._stop_retries = 0
+        self._turn_snapshot = None
+        self._rolled_back = False
+        self._turn_label = user_input
         self.memory.detect_and_inject_project(user_input, self.ctx)
         self.ctx.add_user(self._turn_message(user_input))
         self.memory.save_message("user", user_input)
@@ -378,6 +387,8 @@ class Agent:
                 self.checkpoints.snapshot(paths)
             except OSError as e:
                 return f"Error: could not checkpoint files before editing ({e}); edit not applied."
+        if tool.kind in ("edit", "exec"):
+            self._snapshot_before(name, inputs, every_call=tool.kind == "exec")
 
         ui.tool_running(name)
         try:
@@ -395,6 +406,43 @@ class Agent:
         for note in notes:
             result += f"\n\n[{note.hook.command} reported a problem] {note.describe()}"
         return result
+
+    def _snapshot_before(self, name: str, inputs: dict, every_call: bool):
+        """
+        Snapshot the whole workspace before a risky step: once per turn before
+        the first edit, and before every command (unchanged trees are reused).
+        """
+        cfg = load_settings().get("snapshots") or {}
+        if not cfg.get("enabled", True):
+            return
+        if not every_call and self._turn_snapshot is not None:
+            return
+        if self._snapshots_ok is None:
+            self._snapshots_ok = self.snapshots.available(int(cfg.get("max_files", 20000)))
+        if not self._snapshots_ok:
+            return
+        from ui.terminal import tool_summary
+        label = f"before {name}: {tool_summary(name, inputs)}" if every_call else f"turn: {self._turn_label}"
+        try:
+            with self._edits_lock:
+                snap = self.snapshots.take(label[:120])
+                if self._turn_snapshot is None:
+                    self._turn_snapshot = snap
+        except (SnapshotError, OSError, subprocess.SubprocessError) as e:
+            self._snapshots_ok = False
+            self.ui.info(f"Workspace snapshots are off for this session: {e}")
+
+    def rollback(self, snapshot_id: str) -> list[str]:
+        """Restore the workspace to a snapshot (the /rollback command and the verify loop)."""
+        changed = self.snapshots.restore(snapshot_id)
+        if changed:
+            self.ctx.add_user(
+                "[System: the workspace was rolled back to an earlier snapshot. These files changed: "
+                + ", ".join(changed[:30]) + (" ..." if len(changed) > 30 else "")
+                + ". Re-read them before editing again.]"
+            )
+            self.ctx.add_assistant("Understood. I'll re-read those files before making further changes.")
+        return changed
 
     def delegate(self, tasks: list) -> str:
         """Run independent tasks in parallel sub-agents (the `delegate` tool)."""
@@ -429,6 +477,27 @@ class Agent:
         if not settings.get("enabled", True) or not self._unverified:
             return None
         if self._verify_attempts >= max_attempts:
+            if (settings.get("rollback_on_fail", True) and self._turn_snapshot is not None
+                    and not self._rolled_back):
+                try:
+                    changed = self.snapshots.restore(self._turn_snapshot.id)
+                except (SnapshotError, OSError) as e:
+                    changed = None
+                    self.ui.error(f"Could not roll back the workspace: {e}")
+                if changed is not None:
+                    self._rolled_back = True
+                    self._verify_attempts = 0
+                    self._unverified.clear()
+                    with self._edits_lock:
+                        self._turn_edits.clear()
+                    self.ui.info(f"Checks kept failing; rolled the workspace back to the start of this "
+                                 f"request ({len(changed)} file(s)) to try a different approach.")
+                    return (
+                        f"[System: the checks still failed after {max_attempts} fix attempts, so Deimos rolled "
+                        "the workspace back to its state at the start of this request. All changes from that "
+                        "attempt are gone: " + (", ".join(changed[:30]) or "no files") + ". Re-read the files "
+                        "and try a different approach. Don't weaken or delete tests to make them pass.]"
+                    )
             self.ui.error(f"Checks still failing after {max_attempts} attempts; stopping here.")
             self._unverified.clear()
             return None

@@ -12,6 +12,12 @@ safety check (Jev/Groq yes-no) judges likely to destroy data or reach outside
 the project. Dangerous commands are always confirmed and can never be granted
 "always". Outward tools (git push, PRs) are confirmed even in auto mode.
 
+Deterministic guardrails (agent/guardrails.py) run before all of this: a
+deny rule refuses the call in every mode, an ask rule always asks. The
+model-based safety check can only escalate to asking, never allow.
+sandbox_run on an isolated backend (Docker, E2B) runs without asking in
+auto-edit and auto modes: the workspace is snapshotted before each command.
+
 Answering "a" (always) grants that kind of action for the rest of the
 session: all file edits, one tool, or one command program (e.g. pytest).
 """
@@ -21,6 +27,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
+from agent.guardrails import Guardrails
 from llm.decide import DecisionError, get_decider
 from tools.run_command import is_dangerous
 
@@ -52,12 +59,13 @@ class Verdict:
 
 
 class Permissions:
-    def __init__(self, ui, mode: str = "ask", decider=None):
+    def __init__(self, ui, mode: str = "ask", decider=None, guardrails: Guardrails | None = None):
         if mode not in MODES:
             mode = "ask"
         self.ui = ui
         self.mode = mode
         self._decider = decider
+        self.guardrails = guardrails or Guardrails.from_settings()
         self._grants: set[str] = set()
         self._danger_cache: dict[str, tuple[bool, str | None]] = {}
 
@@ -81,15 +89,29 @@ class Permissions:
         return self._check(tool, inputs, change, ui or self.ui)
 
     def _check(self, tool, inputs: dict, change, ui) -> Verdict:
-        if tool.kind == "read":
-            return Verdict(True)
-        if self.mode == "read-only":
+        # Fixed rules first: the mode, grants and the model can't override a deny
+        paths = tool.target_paths(**inputs) if tool.kind == "edit" else []
+        rule = self.guardrails.evaluate(tool.name, inputs, paths, tool.kind)
+        if rule.action == "deny":
+            return Verdict(False, (
+                f"Denied by {rule.reason}. This is a fixed rule set by the user; don't try to work "
+                "around it. Tell the user what you wanted to do if it is needed."
+            ))
+        if tool.kind != "read" and self.mode == "read-only":
             return Verdict(False, (
                 f"Denied: Deimos is in read-only mode, so {tool.name} cannot run. "
                 "Describe the change you would make instead, or ask the user to switch modes with /mode."
             ))
+        if rule.action == "ask":
+            return self._ask(ui, tool, inputs, change, danger=True, reason=rule.reason, grant=None)
+        if tool.kind == "read" or rule.action == "allow":
+            return Verdict(True)
 
-        if tool.name == "run_command":
+        if tool.name == "sandbox_run" and self._sandbox_isolated(tool):
+            # Isolated and snapshotted: the agent may break things inside it freely
+            if self.mode in ("auto-edit", "auto"):
+                return Verdict(True)
+        elif tool.name in ("run_command", "sandbox_run"):
             command = inputs.get("command", "")
             dangerous, reason = self.command_danger(command)
             if dangerous:
@@ -126,16 +148,23 @@ class Permissions:
 
     # ── Internals ────────────────────────────────────────────────────────────
 
+    @staticmethod
+    def _sandbox_isolated(tool) -> bool:
+        try:
+            return bool(tool.backend().isolated)
+        except Exception:
+            return False
+
     def _exec_grant(self, tool, inputs: dict) -> tuple[str, str] | None:
         """(grant key, what "don't ask again" covers), or None when it can't be granted."""
-        if tool.name not in ("run_command", "sandbox_shell"):
+        if tool.name not in ("run_command", "sandbox_shell", "sandbox_run"):
             return (f"tool:{tool.name}", tool.name)
         command = inputs.get("command", "").strip()
         if not command or _COMPOUND_RE.search(command):
             return None
         program = command.split()[0]
-        if tool.name == "sandbox_shell":
-            return (f"shell:{program}", f"sandboxed `{program}` commands")
+        if tool.name in ("sandbox_shell", "sandbox_run"):
+            return (f"{tool.name}:{program}", f"sandboxed `{program}` commands")
         return (f"cmd:{program}", f"`{program}` commands")
 
     def _ask(self, ui, tool, inputs, change, grant, danger: bool = False, reason: str | None = None) -> Verdict:
@@ -143,7 +172,7 @@ class Permissions:
 
         detail = []
         if change is None or tool.kind != "edit":
-            prompt = "$ " if tool.name in ("run_command", "sandbox_shell") else ""
+            prompt = "$ " if tool.name in ("run_command", "sandbox_shell", "sandbox_run") else ""
             detail.append(f"{WHITE}{prompt}{tool_summary(tool.name, inputs)}{RESET}")
         if reason:
             detail.append(f"{RED if danger else YELLOW}Flagged: {reason}{RESET}")
@@ -155,7 +184,7 @@ class Permissions:
         elif tool.name == "run_command":
             title = "Potentially destructive command" if danger else "Run command"
             question = "Do you want to run this command?"
-        elif tool.name == "sandbox_shell":
+        elif tool.name in ("sandbox_shell", "sandbox_run"):
             title = "Run sandboxed command"
             question = "Do you want to run this command?"
         else:

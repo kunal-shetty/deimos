@@ -20,8 +20,19 @@ DEFAULTS = {
     "jev": {"enabled": True},       # needs TYPESAFE_API_KEY; falls back to Groq
     "tool_output_limit": 8000,      # characters kept inline per tool result
     "hooks": {"pre_tool": [], "post_tool": [], "post_edit": [], "on_stop": []},
-    "verify": {"enabled": True, "commands": [], "max_attempts": 2},
-    "subagents": {"max_parallel": 2},
+    "verify": {"enabled": True, "commands": [], "max_attempts": 2, "rollback_on_fail": True,
+               "lint": True, "test_quality": True},
+    "subagents": {"max_parallel": 2, "worktrees": True},
+    # Sandbox policy, fixed before the agent runs (sandbox/policy.py)
+    "sandbox": {"backend": "auto", "workspace": "rw", "secrets": [], "image": "python:3.12-slim",
+                "runtime": None, "timeout": 120},
+    "guardrails": {"rules": []},    # extra deterministic rules (agent/guardrails.py)
+    "snapshots": {"enabled": True, "max_files": 20000},
+    "tools": {"progressive": True},  # load rarely used tool schemas on demand
+    "routing": {"enabled": False},   # cheap model for simple steps (llm/router.py)
+    "tracing": {"enabled": True},    # OpenTelemetry GenAI spans under .deimos/traces
+    "untrusted": {"wrap": True},     # mark file/web content as data, not instructions
+    "memory": {"procedural": True, "consolidate_on_exit": True},
 }
 
 _cache: dict[str, dict] = {}

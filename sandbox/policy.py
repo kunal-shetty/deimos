@@ -1,0 +1,93 @@
+"""
+Sandbox policy: what a sandboxed command may touch, fixed before it runs.
+
+The policy comes from the "sandbox" block of the settings files (user and
+project), never from the agent. It is frozen once loaded, and guardrails stop
+the agent from editing the settings files that define it, so the agent can't
+widen its own access mid-task (the same rule Docker uses for its sandboxes:
+file access, network and secrets are decided outside the agent).
+
+    "sandbox": {
+      "backend": "auto",              # auto | docker | e2b | local
+      "workspace": "rw",              # rw | ro: how the project is mounted
+      "egress": ["pypi.org", "*.github.com"],   # [] blocks the network entirely
+      "secrets": ["NPM_TOKEN"],       # host env vars passed in; nothing else is
+      "image": "python:3.12-slim",
+      "runtime": null,                # docker runtime: runsc (gVisor), kata (microVM)
+      "timeout": 120, "cpus": 2, "memory": "2g"
+    }
+"""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass, field
+
+# Package registries and GitHub: enough to install dependencies and clone.
+DEFAULT_EGRESS = (
+    "pypi.org", "files.pythonhosted.org",
+    "registry.npmjs.org", "registry.yarnpkg.com",
+    "github.com", "*.github.com", "*.githubusercontent.com", "codeload.github.com",
+    "crates.io", "static.crates.io", "index.crates.io", "proxy.golang.org", "sum.golang.org",
+)
+
+BACKENDS = ("auto", "docker", "e2b", "local")
+
+
+@dataclass(frozen=True)
+class SandboxPolicy:
+    workspace: str
+    backend: str = "auto"
+    workspace_mode: str = "rw"
+    egress: tuple[str, ...] = DEFAULT_EGRESS
+    secrets: tuple[str, ...] = ()
+    image: str = "python:3.12-slim"
+    runtime: str | None = None
+    timeout: int = 120
+    cpus: float = 2
+    memory: str = "2g"
+    extra: dict = field(default_factory=dict, compare=False, hash=False)
+
+    @property
+    def network_enabled(self) -> bool:
+        return bool(self.egress)
+
+    def allows_host(self, host: str) -> bool:
+        """Exact or wildcard (`*.example.com`) match. A wildcard also covers the bare domain."""
+        from sandbox.egress import host_allowed
+        return host_allowed(host, self.egress)
+
+    def secret_env(self, environ: dict | None = None) -> dict[str, str]:
+        """Only the named secrets, and only those that are set."""
+        environ = os.environ if environ is None else environ
+        return {name: environ[name] for name in self.secrets if name in environ}
+
+    def describe(self) -> str:
+        net = "blocked" if not self.egress else f"allowlist ({len(self.egress)} hosts)"
+        return (f"backend={self.backend} workspace={self.workspace_mode} network={net} "
+                f"secrets={len(self.secrets)} timeout={self.timeout}s")
+
+
+def load_policy(cwd: str | None = None, overrides: dict | None = None) -> SandboxPolicy:
+    from settings import load_settings
+    raw = dict(load_settings(cwd).get("sandbox") or {})
+    raw.update(overrides or {})
+    backend = str(raw.get("backend", "auto")).lower()
+    if backend not in BACKENDS:
+        backend = "auto"
+    mode = "ro" if str(raw.get("workspace", "rw")).lower() in ("ro", "read-only", "readonly") else "rw"
+    egress = raw.get("egress", list(DEFAULT_EGRESS))
+    if egress is None or egress is False:
+        egress = []
+    return SandboxPolicy(
+        workspace=os.path.abspath(cwd or os.getcwd()),
+        backend=backend,
+        workspace_mode=mode,
+        egress=tuple(str(h) for h in egress),
+        secrets=tuple(str(s) for s in raw.get("secrets") or ()),
+        image=str(raw.get("image") or "python:3.12-slim"),
+        runtime=raw.get("runtime") or None,
+        timeout=int(raw.get("timeout") or 120),
+        cpus=float(raw.get("cpus") or 2),
+        memory=str(raw.get("memory") or "2g"),
+    )

@@ -146,6 +146,15 @@ TOOL_LABELS = {
     "git_branch":      "Git branch",
     "github_pr":       "GitHub PR",
     "delegate":        "Delegate",
+    "sandbox_run":     "Sandbox",
+    "load_tools":      "Load tools",
+    "find_symbol":     "Symbol",
+    "list_symbols":    "Symbols",
+    "find_references": "References",
+    "run_tool_script": "Script",
+    "browser_check":   "Browser",
+    "best_of_n":       "Best of N",
+    "ask_agent":       "Ask agent",
 }
 
 # Result strings starting with any of these are rendered as failures
@@ -243,7 +252,7 @@ def tool_summary(name: str, inputs: dict) -> str:
         tasks = [t for t in inputs.get("tasks") or [] if isinstance(t, dict)]
         ids = ", ".join(str(t.get("id") or f"t{i}") for i, t in enumerate(tasks, 1))
         return f"{len(tasks)} task{'s' if len(tasks) != 1 else ''}: {ids}"
-    if name in ("run_command", "sandbox_shell"):
+    if name in ("run_command", "sandbox_shell", "sandbox_run"):
         cwd = f"  (in {inputs['cwd']})" if inputs.get("cwd") else ""
         return f"{inputs.get('command', '')}{cwd}"
     if name == "list_directory":

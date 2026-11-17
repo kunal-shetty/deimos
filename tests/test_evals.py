@@ -120,8 +120,11 @@ def test_file_checks(tmp_path):
 
 def test_command_check_reports_output(tmp_path):
     ctx = _ctx(tmp_path)
-    assert evaluate({"type": "command_passes", "command": "true"}, ctx).passed
-    bad = evaluate({"type": "command_passes", "command": "echo nope; exit 3"}, ctx)
+    import sys
+    py = f'"{sys.executable}"'
+    assert evaluate({"type": "command_passes", "command": f"{py} -c \"print('ok')\""}, ctx).passed
+    bad = evaluate({"type": "command_passes",
+                    "command": f"{py} -c \"import sys; print('nope'); sys.exit(3)\""}, ctx)
     assert not bad.passed and "exited 3" in bad.detail and "nope" in bad.detail
 
 

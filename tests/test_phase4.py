@@ -175,7 +175,8 @@ def test_failed_check_is_sent_back_and_the_agent_fixes_it(home, tmp_path, monkey
 
 def test_checks_stop_after_max_attempts(home, tmp_path, monkeypatch):
     (home.project / "f.py").write_text("x = 1\n", encoding="utf-8")
-    home(user={"verify": {"commands": [_script(tmp_path, "fail.py", "import sys; sys.exit(1)")], "max_attempts": 1}})
+    home(user={"verify": {"commands": [_script(tmp_path, "fail.py", "import sys; sys.exit(1)")], "max_attempts": 1,
+                          "rollback_on_fail": False}})
     monkeypatch.setattr("agent.core.needs_verification", lambda files, request: True)
     llm = _scripted_llm(
         _tool_call("edit_file", {"path": "f.py", "old_text": "x = 1", "new_text": "x = 2"}, "c1"),
@@ -188,6 +189,27 @@ def test_checks_stop_after_max_attempts(home, tmp_path, monkeypatch):
     assert llm.complete_stream.call_count == 3
 
 
+def test_failing_checks_roll_back_the_workspace_and_retry_once(home, tmp_path, monkeypatch):
+    target = home.project / "f.py"
+    target.write_text("x = 1\n", encoding="utf-8")
+    home(user={"verify": {"commands": [_script(tmp_path, "fail.py", "import sys; sys.exit(1)")], "max_attempts": 1}})
+    monkeypatch.setattr("agent.core.needs_verification", lambda files, request: True)
+    llm = _scripted_llm(
+        _tool_call("edit_file", {"path": "f.py", "old_text": "x = 1", "new_text": "x = 2"}, "c1"),
+        _reply("Done."),                 # check fails (attempt 1 of 1)
+        _reply("Still done."),           # attempts exhausted -> roll back
+        _tool_call("edit_file", {"path": "f.py", "old_text": "x = 1", "new_text": "x = 3"}, "c2"),
+        _reply("Done again."),           # fails again
+        _reply("Giving up."),            # exhausted again; no second rollback
+    )
+    agent = _agent(llm)
+    agent.run("change x")
+    sent = [str(m["content"]) for m in agent.ctx.messages if m["role"] == "user"]
+    assert any("rolled the workspace back" in s for s in sent)
+    assert target.read_text(encoding="utf-8") == "x = 3\n"  # the retry started from the original file
+    agent.ui.error.assert_any_call("Checks still failing after 1 attempts; stopping here.")
+
+
 def test_turns_without_edits_skip_checks(home, tmp_path):
     home(user={"verify": {"commands": [_script(tmp_path, "boom.py", "raise SystemExit(1)")]}})
     llm = _scripted_llm(_reply("Just answering."))
@@ -197,7 +219,7 @@ def test_turns_without_edits_skip_checks(home, tmp_path):
 
 
 def test_on_stop_hook_keeps_the_agent_working(home, tmp_path):
-    flag = tmp_path / "flag"
+    flag = home.project / "flag"  # inside the project: writing outside it always asks
     hook = _script(tmp_path, "stop.py", f"import os, sys; sys.exit(0 if os.path.exists(r'{flag}') else 1)")
     home(user={"hooks": {"on_stop": [hook]}, "verify": {"enabled": False}})
     llm = _scripted_llm(

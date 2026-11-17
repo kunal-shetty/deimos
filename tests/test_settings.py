@@ -16,7 +16,8 @@ def test_project_settings_override_user_settings(tmp_path, monkeypatch):
     s = settings.load_settings(str(project))
 
     assert s["permission_mode"] == "auto-edit"
-    assert s["verify"] == {"enabled": True, "commands": ["pytest -q"], "max_attempts": 5}
+    assert s["verify"]["commands"] == ["pytest -q"] and s["verify"]["max_attempts"] == 5
+    assert s["verify"]["enabled"] is True and s["verify"]["rollback_on_fail"] is True
     assert s["hooks"]["pre_tool"] == []  # defaults survive partial overrides
     settings.reload_settings()
 
