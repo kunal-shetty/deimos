@@ -10,8 +10,8 @@ Sandbox backends: where `sandbox_run` commands execute.
           container, Firecracker-backed when configured that way).
   e2b     A Firecracker microVM in E2B's cloud (needs `pip install e2b` and
           E2B_API_KEY). The project is uploaded once and files the command
-          changes are copied back. Network is all-or-nothing there: the host
-          allowlist is not enforced.
+          changes are copied back. The egress allowlist is enforced by E2B
+          (deny_out all, allow_out the policy's hosts) with SDK 2.x.
   local   Plain subprocess on this machine. NOT isolated: it only scrubs the
           environment down to the allowed secrets and points HTTP(S)_PROXY at
           the egress proxy, which programs may ignore. Used when nothing else
@@ -275,15 +275,23 @@ class E2BBackend(Backend):
             return False, "E2B_API_KEY is not set"
         return True, "E2B API key found"
 
+    def network_opts(self) -> dict | None:
+        """E2B egress rules: deny everything, then allow the policy's hosts (wildcards supported)."""
+        egress = list(self.policy.egress)
+        if "*" in egress:
+            return None  # unrestricted
+        return {"deny_out": ["0.0.0.0/0"], **({"allow_out": egress} if egress else {})}
+
     def _start(self):
         if self._sbx is not None:
             return
         from e2b import Sandbox
         kwargs = {"timeout": max(300, self.policy.timeout * 4), "envs": self.policy.secret_env()}
-        try:
+        network = self.network_opts()
+        if hasattr(Sandbox, "create"):  # SDK 2.x: egress allowlist enforced by E2B
+            self._sbx = Sandbox.create(network=network, **kwargs) if network else Sandbox.create(**kwargs)
+        else:  # SDK 1.x: network on/off only
             self._sbx = Sandbox(allow_internet_access=self.policy.network_enabled, **kwargs)
-        except TypeError:  # older SDKs have no network switch
-            self._sbx = Sandbox(**kwargs)
         self._upload()
 
     def _upload(self):
@@ -306,8 +314,10 @@ class E2BBackend(Backend):
             r = self._sbx.commands.run(command, cwd=self.REMOTE, timeout=timeout)
             code, out = r.exit_code, (r.stdout or "") + (r.stderr or "")
         except Exception as e:  # the SDK raises on non-zero exit
-            code = getattr(e, "exit_code", 1)
-            out = (getattr(e, "stdout", "") or "") + (getattr(e, "stderr", "") or str(e))
+            if hasattr(e, "exit_code"):
+                code, out = e.exit_code, (getattr(e, "stdout", "") or "") + (getattr(e, "stderr", "") or "")
+            else:
+                code, out = 1, f"E2B error: {e}"
         if self.policy.workspace_mode == "rw":
             self._sync_back()
         return ExecResult(code, out, self.name)

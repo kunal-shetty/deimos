@@ -12,7 +12,7 @@ The agent runs the code it writes with `sandbox_run`. There are three backends:
 | Backend | Isolation | Network | Notes |
 |---|---|---|---|
 | `docker` | Container with all caps dropped, no-new-privileges, pid/cpu/memory limits. Set `runtime` to `runsc` (gVisor) or a Kata runtime to give each sandbox its own kernel (Kata runs a microVM per container; it can use Firecracker). | `--network none`, or an `--internal` network whose only route out is the egress proxy sidecar | One long-lived container per session; the project is bind-mounted at `/workspace` |
-| `e2b` | Firecracker microVM in E2B's cloud | On or off only (the host allowlist is not enforced there) | `pip install deimos[e2b]` and set `E2B_API_KEY`. The project is uploaded once; changed files are copied back |
+| `e2b` | Firecracker microVM in E2B's cloud | Host allowlist enforced by E2B (`deny_out` all, `allow_out` the policy's hosts; wildcards work) | `pip install deimos[e2b]` and set `E2B_API_KEY`. The project is uploaded once; changed files are copied back |
 | `local` | **None.** A subprocess with a scrubbed environment and `HTTP(S)_PROXY` pointed at the egress proxy | Only for programs that honour the proxy variables | Fallback when nothing else is available. Treated as unsandboxed by the permission system |
 
 `backend: "auto"` picks docker, then e2b, then local. On an isolated backend, `sandbox_run` runs

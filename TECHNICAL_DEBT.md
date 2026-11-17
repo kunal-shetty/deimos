@@ -15,9 +15,9 @@ This document tracks known architectural weaknesses, bugs, and planned improveme
 
 ## Agent infrastructure: known limits (November 2026)
 
-- **Docker and E2B backends are untested against a live daemon/account**: unit tests cover command construction and policy; the development machine had neither Docker nor an E2B key. Run `/sandbox` and a `sandbox_run` smoke test on a Docker host before relying on it.
+- **Docker backend is untested against a live daemon**: unit tests cover command construction. E2B was verified live on 2026-11-17 (upload, pip install from PyPI, pytest, file sync back, example.com blocked).
 - **Local sandbox fallback is not isolation**: it scrubs env vars and sets proxy variables, which programs may ignore. Permissions treat it as unsandboxed.
-- **E2B egress**: network is on/off only; the host allowlist isn't enforced there. Deleted files aren't synced back.
+- **E2B sync**: files the command deletes in the VM aren't deleted locally; blocked hosts aren't named in the result (curl just fails).
 - **No Firecracker backend of our own**: microVM isolation comes from E2B (Firecracker) or a Kata Docker runtime. Firecracker directly needs Linux + KVM.
 - **Background jobs are single-machine**: SQLite journal + resume, not a workflow engine (Temporal/Inngest). A cancelled job's process may still write status.
 - **Code index is symbol-level, not LSP**: no type resolution; references are word-boundary matches.

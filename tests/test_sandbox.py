@@ -125,6 +125,14 @@ def test_docker_with_egress_uses_an_internal_network_and_proxy(tmp_path):
     assert "HTTPS_PROXY=http://deimos-egress-t2:3128" in cmd
 
 
+def test_e2b_network_rules_follow_the_policy(tmp_path):
+    from sandbox.backends import E2BBackend
+    allow = E2BBackend(SandboxPolicy(workspace=str(tmp_path), egress=("pypi.org", "*.github.com")))
+    assert allow.network_opts() == {"deny_out": ["0.0.0.0/0"], "allow_out": ["pypi.org", "*.github.com"]}
+    assert E2BBackend(SandboxPolicy(workspace=str(tmp_path), egress=())).network_opts() == {"deny_out": ["0.0.0.0/0"]}
+    assert E2BBackend(SandboxPolicy(workspace=str(tmp_path), egress=("*",))).network_opts() is None
+
+
 def test_auto_backend_falls_back_to_local(tmp_path, monkeypatch):
     monkeypatch.setattr(DockerBackend, "available", classmethod(lambda cls: (False, "no docker")))
     from sandbox.backends import E2BBackend
