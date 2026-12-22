@@ -2,6 +2,7 @@ import json
 import re
 import threading
 import time
+import uuid
 import requests
 from config import LLM_API_KEY, LLM_MODEL, LLM_PROVIDER
 from llm.costs import METER
@@ -9,6 +10,7 @@ from llm.providers import get_provider
 
 RETRY_ATTEMPTS = 5
 RETRY_BASE_DELAY = 2   # seconds — doubles each attempt
+MAX_RETRY_WAIT = 120   # a longer retry-after (a daily quota) fails now instead of hanging
 REQUEST_TIMEOUT = 180  # (connect, read) seconds — never hang forever on a stuck connection
 
 
@@ -91,35 +93,11 @@ class LLMClient:
 
         self._track_usage(data.get("usage"))
 
-        choice = data["choices"][0]
-        msg = choice["message"]
-        finish_reason = choice["finish_reason"]
-
-        text = msg.get("content") or None
-        tool_calls = []
-
-        if msg.get("tool_calls"):
-            for tc in msg["tool_calls"]:
-                try:
-                    parsed_inputs = json.loads(tc["function"]["arguments"])
-                except (json.JSONDecodeError, TypeError):
-                    parsed_inputs = {}
-                if not isinstance(parsed_inputs, dict):
-                    parsed_inputs = {}
-                tool_calls.append({
-                    "id": tc["id"],
-                    "name": tc["function"]["name"],
-                    "inputs": parsed_inputs,
-                })
-
-        stop_reason = "tool_use" if finish_reason == "tool_calls" else "end_turn"
-
-        return {
-            "stop_reason": stop_reason,
-            "text": text,
-            "tool_calls": tool_calls,
-            "raw_content": msg,
-        }
+        choice = _first_choice(data)
+        msg = choice.get("message") or {}
+        calls = [{"id": tc.get("id"), **{k: (tc.get("function") or {}).get(k) for k in ("name", "arguments")}}
+                 for tc in msg.get("tool_calls") or []]
+        return _normalize(msg.get("content"), calls, choice.get("finish_reason"))
 
     def complete_stream(self, system: str, messages: list[dict], tools: list[dict], on_chunk, max_tokens: int = 4096, temperature: float = 1.0) -> dict:
         """
@@ -148,91 +126,64 @@ class LLMClient:
         text_parts = []
         tool_calls_acc: dict[int, dict] = {}
         finish_reason = None
+        done = False
         usage = None  # the last report counts; some providers send it twice
 
-        for line in response.iter_lines():
-            if not line:
-                continue
-            line = line.decode("utf-8")
-            if not line.startswith("data: "):
-                continue
+        try:
+            for line in response.iter_lines():
+                if not line:
+                    continue
+                line = line.decode("utf-8")
+                if not line.startswith("data:"):
+                    continue
 
-            data_str = line[len("data: "):]
-            if data_str.strip() == "[DONE]":
-                break
+                data_str = line[len("data:"):].strip()
+                if data_str == "[DONE]":
+                    done = True
+                    break
 
-            try:
-                chunk = json.loads(data_str)
-            except json.JSONDecodeError:
-                continue
+                try:
+                    chunk = json.loads(data_str)
+                except json.JSONDecodeError:
+                    continue
 
-            usage = chunk.get("usage") or (chunk.get("x_groq") or {}).get("usage") or usage
+                usage = chunk.get("usage") or (chunk.get("x_groq") or {}).get("usage") or usage
+                if chunk.get("error"):  # providers report failures after the 200 inside the stream
+                    raise RuntimeError(f"The model stream failed: {_error_text(chunk['error'])}")
 
-            choices = chunk.get("choices") or []
-            if not choices:
-                continue
+                choices = chunk.get("choices") or []
+                if not choices:
+                    continue
 
-            choice = choices[0]
-            delta = choice.get("delta", {})
+                choice = choices[0]
+                delta = choice.get("delta") or {}
 
-            if choice.get("finish_reason"):
-                finish_reason = choice["finish_reason"]
+                if choice.get("finish_reason"):
+                    finish_reason = choice["finish_reason"]
 
-            content = delta.get("content")
-            if content:
-                text_parts.append(content)
-                on_chunk(content)
+                content = delta.get("content")
+                if content:
+                    text_parts.append(content)
+                    on_chunk(content)
 
-            for tc_delta in delta.get("tool_calls") or []:
-                idx = tc_delta.get("index", 0)
-                if idx not in tool_calls_acc:
-                    tool_calls_acc[idx] = {"id": "", "name": "", "arguments": ""}
+                for tc_delta in delta.get("tool_calls") or []:
+                    idx = tc_delta.get("index") or 0
+                    if idx not in tool_calls_acc:
+                        tool_calls_acc[idx] = {"id": "", "name": "", "arguments": ""}
 
-                if tc_delta.get("id"):
-                    tool_calls_acc[idx]["id"] = tc_delta["id"]
+                    if tc_delta.get("id"):
+                        tool_calls_acc[idx]["id"] = tc_delta["id"]
 
-                fn = tc_delta.get("function", {})
-                if fn.get("name"):
-                    tool_calls_acc[idx]["name"] += fn["name"]
-                if fn.get("arguments"):
-                    tool_calls_acc[idx]["arguments"] += fn["arguments"]
-
-        self._track_usage(usage)
-        text = "".join(text_parts) or None
-
-        tool_calls = []
-        for idx in sorted(tool_calls_acc.keys()):
-            tc = tool_calls_acc[idx]
-            try:
-                inputs = json.loads(tc["arguments"]) if tc["arguments"] else {}
-            except json.JSONDecodeError:
-                inputs = {}
-            if not isinstance(inputs, dict):
-                inputs = {}
-            tool_calls.append({"id": tc["id"], "name": tc["name"], "inputs": inputs})
-
-        stop_reason = "tool_use" if finish_reason == "tool_calls" else "end_turn"
-
-        raw_content = {"role": "assistant", "content": text}
-        if tool_calls:
-            raw_content["tool_calls"] = [
-                {
-                    "id": tc["id"],
-                    "type": "function",
-                    "function": {
-                        "name": tc["name"],
-                        "arguments": json.dumps(tc["inputs"]),
-                    },
-                }
-                for tc in tool_calls
-            ]
-
-        return {
-            "stop_reason": stop_reason,
-            "text": text,
-            "tool_calls": tool_calls,
-            "raw_content": raw_content,
-        }
+                    fn = tc_delta.get("function") or {}
+                    if fn.get("name"):
+                        tool_calls_acc[idx]["name"] += fn["name"]
+                    if fn.get("arguments"):
+                        tool_calls_acc[idx]["arguments"] += fn["arguments"]
+        finally:  # a reply that broke off is billed too
+            self._track_usage(usage)
+        if not done and finish_reason is None:
+            raise RuntimeError("The model stream ended early (connection lost)")
+        return _normalize("".join(text_parts), [tool_calls_acc[i] for i in sorted(tool_calls_acc)], finish_reason)
 
     def complete_json(self, system: str, messages: list[dict], max_tokens: int = 1000, temperature: float = 0.2) -> dict:
         """
@@ -261,7 +212,7 @@ class LLMClient:
             response = self._post_with_retry(payload)
         data = response.json()
         self._track_usage(data.get("usage"))
-        content = data["choices"][0]["message"].get("content") or "{}"
+        content = (_first_choice(data).get("message") or {}).get("content") or "{}"
 
         try:
             parsed = parse_json_text(content)
@@ -282,31 +233,36 @@ class LLMClient:
         return text or None
 
     def _post_with_retry(self, payload: dict, stream: bool = False) -> requests.Response:
-        """POST with exponential backoff on 429 rate limit responses. Raises BudgetExceeded over budget."""
-        METER.check(self.provider.name, self.model)
+        """
+        POST with exponential backoff on rate limits, server errors and dropped
+        connections. Raises BudgetExceeded over budget, also between retries:
+        sub-agents may have spent the rest while this call was waiting.
+        """
         delay = RETRY_BASE_DELAY
         for attempt in range(1, RETRY_ATTEMPTS + 1):
-            response = requests.post(self._url, headers=self._headers, json=payload,
-                                     stream=stream, timeout=REQUEST_TIMEOUT)
-
-            if response.status_code == 429:
-                # Check if Groq gave us a retry-after header
-                retry_after = response.headers.get("retry-after")
-                wait = float(retry_after) if retry_after else delay
-
-                if attempt == RETRY_ATTEMPTS:
+            last = attempt == RETRY_ATTEMPTS
+            wait = delay
+            METER.check(self.provider.name, self.model)
+            try:
+                response = requests.post(self._url, headers=self._headers, json=payload,
+                                         stream=stream, timeout=REQUEST_TIMEOUT)
+            except requests.ConnectionError:
+                if last:
+                    raise
+                reason = "Connection failed"
+            else:
+                if response.status_code != 429 and response.status_code < 500:
+                    response.raise_for_status()
+                    return response
+                reason = "Rate limited" if response.status_code == 429 else f"Server error {response.status_code}"
+                wait = _retry_after(response.headers.get("retry-after"), delay)
+                if last or wait > MAX_RETRY_WAIT:
                     response.raise_for_status()
 
-                print(f"\r  \033[2mRate limited, retrying in {wait:.0f}s (attempt {attempt}/{RETRY_ATTEMPTS})...\033[0m",
-                      end="", flush=True)
-                time.sleep(wait)
-                delay *= 2
-                continue
-
-            response.raise_for_status()
-            return response
-
-        response.raise_for_status()  # final raise if somehow exhausted
+            print(f"\r  \033[2m{reason}, retrying in {wait:.0f}s (attempt {attempt}/{RETRY_ATTEMPTS})...\033[0m",
+                  end="", flush=True)
+            time.sleep(wait)
+            delay *= 2
 
 
 _fast_client: LLMClient | None = None
@@ -334,6 +290,65 @@ def parse_json_text(raw: str):
 
 
 # ── helpers ──────────────────────────────────────────────────────────────────
+
+def _retry_after(header: str | None, default: float) -> float:
+    """Seconds from a retry-after header, which may also be an HTTP date."""
+    try:
+        return max(0.0, float(header))
+    except (TypeError, ValueError):
+        return default
+
+
+def _error_text(error) -> str:
+    return str(error.get("message") or error) if isinstance(error, dict) else str(error)
+
+
+def _first_choice(data: dict) -> dict:
+    """The first choice, or an error that says what the provider sent instead (some report errors with a 200)."""
+    if not data.get("choices"):
+        raise RuntimeError(f"The model returned no reply: {_error_text(data.get('error') or 'empty response')}")
+    return data["choices"][0]
+
+
+def _normalize(text: str | None, calls: list[dict], finish_reason: str | None) -> dict:
+    """The response dict of complete(), from the reply's text and raw tool calls ({id, name, arguments})."""
+    text = text or None
+    truncated = finish_reason == "length" and bool(calls)
+    if truncated:
+        # Arguments cut off at the limit are incomplete; never run them
+        notice = "(The response hit the token limit before finishing a tool call.)"
+        text = f"{text}\n\n{notice}" if text else notice
+        calls = []
+
+    tool_calls = []
+    for c in calls:
+        arguments = c.get("arguments") or "{}"
+        call = {"id": c.get("id") or f"call_{uuid.uuid4().hex[:12]}", "name": c.get("name") or "", "inputs": {}}
+        try:
+            inputs = json.loads(arguments)
+        except (json.JSONDecodeError, TypeError):
+            inputs = None
+        if isinstance(inputs, dict):
+            call["inputs"] = inputs
+        elif inputs is not None or arguments != "null":
+            call["invalid"] = arguments  # the agent reports this instead of running the tool
+        tool_calls.append(call)
+
+    raw_content = {"role": "assistant", "content": text}
+    if tool_calls:
+        raw_content["tool_calls"] = [
+            {"id": c["id"], "type": "function",
+             "function": {"name": c["name"], "arguments": json.dumps(c["inputs"])}}
+            for c in tool_calls
+        ]
+    return {
+        "stop_reason": "tool_use" if tool_calls else "end_turn",
+        "text": text,
+        "tool_calls": tool_calls,
+        "raw_content": raw_content,
+        "truncated": truncated,
+    }
+
 
 def _to_oai_tool(tool: dict) -> dict:
     """Convert Anthropic tool schema to OpenAI function tool format."""
