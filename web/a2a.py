@@ -18,6 +18,7 @@ token stored in ~/.deimos/a2a_token (created on first start).
 
 from __future__ import annotations
 
+import asyncio
 import os
 import secrets
 import time
@@ -26,6 +27,7 @@ from datetime import datetime, timezone
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
+from auth.manager import write_private
 from config import LOCAL_DIR
 
 TOKEN_FILE = LOCAL_DIR / "a2a_token"
@@ -42,12 +44,7 @@ def load_token() -> str:
     except OSError:
         pass
     token = secrets.token_urlsafe(32)
-    TOKEN_FILE.parent.mkdir(parents=True, exist_ok=True)
-    TOKEN_FILE.write_text(token, encoding="utf-8")
-    try:
-        os.chmod(TOKEN_FILE, 0o600)
-    except OSError:
-        pass
+    write_private(TOKEN_FILE, token)
     return token
 
 
@@ -125,23 +122,29 @@ def create_app(token: str | None = None, store=None, submit=None, wait_timeout: 
             body = await request.json()
         except ValueError:
             return _error(None, -32700, "parse error")
+        if not isinstance(body, dict):
+            return _error(None, -32600, "invalid request")
         id_, method, params = body.get("id"), body.get("method"), body.get("params") or {}
+        if not isinstance(params, dict):
+            return _error(id_, -32602, "params must be an object")
         if method == "message/send":
-            parts = ((params.get("message") or {}).get("parts")) or []
-            text = "\n".join(p.get("text", "") for p in parts if p.get("kind", p.get("type")) == "text").strip()
+            message = params.get("message")
+            parts = message.get("parts") if isinstance(message, dict) else None
+            text = "\n".join(str(p.get("text") or "") for p in (parts if isinstance(parts, list) else [])
+                             if isinstance(p, dict) and p.get("kind", p.get("type")) == "text").strip()
             if not text:
                 return _error(id_, -32602, "message has no text parts")
             try:
                 job = submit(text)
             except Exception as e:
                 return _error(id_, -32603, f"could not start the task: {e}")
-            if (params.get("configuration") or {}).get("blocking"):
+            configuration = params.get("configuration")
+            if isinstance(configuration, dict) and configuration.get("blocking"):
                 deadline = time.time() + wait_timeout
                 while time.time() < deadline:
                     job = store.refresh(store.get(job.id))
                     if job.status in ("done", "failed", "cancelled"):
                         break
-                    import asyncio
                     await asyncio.sleep(2)
             return {"jsonrpc": "2.0", "id": id_, "result": job_to_task(store.get(job.id))}
         if method in ("tasks/get", "tasks/cancel"):
@@ -149,9 +152,11 @@ def create_app(token: str | None = None, store=None, submit=None, wait_timeout: 
             if job is None:
                 return _error(id_, -32001, "task not found")
             if method == "tasks/cancel":
+                job = store.refresh(job)
                 if job.status in ("done", "failed", "cancelled"):
                     return _error(id_, -32002, "task is not cancelable")
-                _terminate(job.pid)
+                if job.status == "running":  # otherwise the pid may belong to another program by now
+                    _terminate(job.pid)
                 store.update(job.id, status="cancelled")
                 job = store.get(job.id)
             return {"jsonrpc": "2.0", "id": id_, "result": job_to_task(store.refresh(job))}
