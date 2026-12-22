@@ -12,7 +12,7 @@ import json
 import asyncio
 from pathlib import Path
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import HTMLResponse, PlainTextResponse
+from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse
 
 from config import SUPABASE_URL, SUPABASE_KEY
 
@@ -20,21 +20,58 @@ app = FastAPI(title="Deimos Dashboard")
 
 # No CORS: the dashboard page is same-origin, and other websites must not be
 # able to read your memories from it. Requests addressed to any other host
-# name are refused too, which blocks DNS-rebinding tricks.
+# name are refused too, which blocks DNS-rebinding tricks. Browsers let any
+# website open a WebSocket or send a simple POST to a local server, so those
+# must come from the dashboard page itself (or from the agent, which is not a
+# browser and sends no Origin). Other machines are refused whatever they claim.
 _LOCAL_HOSTS = {"127.0.0.1", "localhost", "[::1]"}
+_LOOPBACK = {"127.0.0.1", "::1", "::ffff:127.0.0.1"}
+
+# Stored content is escaped by the page; if some ever isn't, this stops it
+# from sending your memories anywhere.
+_PAGE_HEADERS = {
+    "Content-Security-Policy": (
+        "default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' https://cdn.tailwindcss.com; "
+        "style-src 'unsafe-inline' https://cdnjs.cloudflare.com https://fonts.googleapis.com; "
+        "font-src https://cdnjs.cloudflare.com https://fonts.gstatic.com; "
+        "connect-src 'self' ws://127.0.0.1:* ws://localhost:*; "
+        "base-uri 'none'; form-action 'none'; frame-ancestors 'none'"),
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "no-referrer",
+}
+
+
+def _allowed(connection: Request | WebSocket) -> bool:
+    headers = connection.headers
+    host = headers.get("host") or ""
+    if not connection.client or connection.client.host not in _LOOPBACK:
+        return False
+    if host.rsplit(":", 1)[0] not in _LOCAL_HOSTS:
+        return False
+    if headers.get("origin") not in (None, f"http://{host}"):
+        return False
+    # Opening the page from a link is fine; other sites loading the API is not
+    return connection.url.path == "/" or headers.get("sec-fetch-site") in (None, "same-origin", "none")
 
 
 @app.middleware("http")
-async def only_local_hosts(request: Request, call_next):
-    host = (request.headers.get("host") or "").rsplit(":", 1)[0]
-    if host not in _LOCAL_HOSTS:
+async def only_local_requests(request: Request, call_next):
+    if not _allowed(request):
         return PlainTextResponse("Forbidden", status_code=403)
     return await call_next(request)
 
 
+@app.exception_handler(Exception)
+async def report_failure(request: Request, error: Exception):
+    return JSONResponse({"detail": f"Couldn't load this: {getattr(error, 'message', None) or error}"},
+                        status_code=503)
+
+
 def _user_id():
     from auth.manager import get_auth
-    user_id = get_auth().get_user_id()
+    auth = get_auth()
+    auth.reload()  # follow `deimos login` / `deimos logout` in a terminal
+    user_id = auth.get_user_id()
     if not user_id:
         raise HTTPException(status_code=503, detail="Not signed in. Run `deimos login`.")
     return user_id
@@ -50,24 +87,30 @@ class ConnectionManager:
         self.active_connections.append(websocket)
 
     def disconnect(self, websocket: WebSocket):
-        self.active_connections.remove(websocket)
+        if websocket in self.active_connections:
+            self.active_connections.remove(websocket)
 
     async def broadcast(self, message: dict):
-        for connection in self.active_connections:
+        for connection in list(self.active_connections):
             try:
                 await connection.send_json(message)
             except Exception:
-                pass
+                self.disconnect(connection)
 
 manager = ConnectionManager()
 
 @app.websocket("/ws")
 async def websocket_endpoint(websocket: WebSocket):
+    if not _allowed(websocket):
+        await websocket.close(code=1008)
+        return
     await manager.connect(websocket)
     try:
         while True:
             await websocket.receive_text() # Keep connection alive
     except WebSocketDisconnect:
+        pass
+    finally:
         manager.disconnect(websocket)
 
 # Endpoint for the agent to push updates to the dashboard
@@ -100,6 +143,7 @@ def get_conversations(limit: int = 30):
 
 @app.get("/api/conversations/{conversation_id}/messages")
 def get_messages(conversation_id: str):
+    _user_id()
     client = _get_supabase()
     result = (
         client.table("messages")
@@ -172,6 +216,7 @@ def get_plans(project_dir: str = None):
 @app.get("/api/status")
 def get_status():
     from auth.manager import get_auth
+    get_auth().reload()
     return {
         "supabase_configured": bool(SUPABASE_URL and SUPABASE_KEY),
         "signed_in": bool(get_auth().get_user_id()),
@@ -180,7 +225,7 @@ def get_status():
 
 @app.get("/", response_class=HTMLResponse)
 def dashboard_home():
-    return DASHBOARD_HTML
+    return HTMLResponse(DASHBOARD_HTML, headers=_PAGE_HEADERS)
 
 DASHBOARD_HTML = """<!DOCTYPE html>
 <html lang="en">
@@ -258,6 +303,9 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     </div>
 
     <script>
+        // Stored content (memories, plans, agent output) is data, never HTML
+        const esc = v => String(v ?? '').replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
+
         // --- State Management ---
         let currentTab = 'conversations';
 
@@ -302,7 +350,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
                     <span class="text-[10px] font-bold ${color}">${label}</span>
                     <span class="text-[9px] text-slate-600">${new Date().toLocaleTimeString()}</span>
                 </div>
-                <div class="text-slate-300">${data.message}</div>
+                <div class="text-slate-300">${esc(data.message)}</div>
             `;
             content.appendChild(entry);
             content.scrollTop = content.scrollHeight;
@@ -335,9 +383,10 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
                 const r = await fetch(endpoint);
                 const data = await r.json();
+                if (!r.ok) throw new Error(data.detail);
                 renderTab(tab, data);
             } catch (e) {
-                el.innerHTML = `<div class="text-center p-12 text-red-400">Error loading data: ${e}</div>`;
+                el.innerHTML = `<div class="text-center p-12 text-red-400">Error loading data: ${esc(e.message)}</div>`;
             }
         }
 
@@ -352,8 +401,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
                 el.innerHTML = data.map(c => `
                     <div class="glass p-4 rounded-xl flex justify-between items-center hover:border-sky-500/50 transition-colors cursor-pointer group">
                         <div>
-                            <div class="font-semibold text-white group-hover:text-sky-400 transition-colors">${c.title || '(untitled)'}</div>
-                            <div class="text-xs text-slate-500">${(c.started_at || '').slice(0,16).replace('T',' ')} · ${c.id}</div>
+                            <div class="font-semibold text-white group-hover:text-sky-400 transition-colors">${esc(c.title || '(untitled)')}</div>
+                            <div class="text-xs text-slate-500">${esc((c.started_at || '').slice(0,16).replace('T',' '))} · ${esc(c.id)}</div>
                         </div>
                         <i class="fa-solid fa-chevron-right text-slate-600 group-hover:text-sky-400 transition-all translate-x-0 group-hover:translate-x-1"></i>
                     </div>
@@ -362,12 +411,12 @@ DASHBOARD_HTML = """<!DOCTYPE html>
                 el.innerHTML = data.map(f => `
                     <div class="glass p-4 rounded-xl">
                         <div class="flex justify-between items-start mb-2">
-                            <div class="font-bold text-sky-400 mono text-sm">${f.key}</div>
-                            <div class="text-[10px] px-2 py-0.5 rounded bg-sky-900/30 text-sky-400 border border-sky-800">conf ${f.confidence}</div>
+                            <div class="font-bold text-sky-400 mono text-sm">${esc(f.key)}</div>
+                            <div class="text-[10px] px-2 py-0.5 rounded bg-sky-900/30 text-sky-400 border border-sky-800">conf ${esc(f.confidence)}</div>
                         </div>
-                        <div class="text-slate-300 text-sm">${f.value}</div>
+                        <div class="text-slate-300 text-sm">${esc(f.value)}</div>
                         <div class="mt-3 w-full bg-slate-800 h-1 rounded-full overflow-hidden">
-                            <div class="bg-sky-500 h-full" style="width:${f.confidence*100}%"></div>
+                            <div class="bg-sky-500 h-full" style="width:${Number(f.confidence) * 100 || 0}%"></div>
                         </div>
                     </div>
                 `).join('');
@@ -376,13 +425,13 @@ DASHBOARD_HTML = """<!DOCTYPE html>
                 el.innerHTML = names.map(name => `
                     <div class="glass p-4 rounded-xl mb-4">
                         <div class="text-white font-bold mb-3 flex items-center gap-2">
-                            <i class="fa-solid fa-folder text-sky-500"></i> ${name}
+                            <i class="fa-solid fa-folder text-sky-500"></i> ${esc(name)}
                         </div>
                         <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
                             ${data[name].map(f => `
                                 <div class="bg-slate-800/50 p-2 rounded border border-slate-700">
-                                    <div class="text-[10px] text-slate-500 uppercase font-bold">${f.key}</div>
-                                    <div class="text-sm text-slate-300">${f.value}</div>
+                                    <div class="text-[10px] text-slate-500 uppercase font-bold">${esc(f.key)}</div>
+                                    <div class="text-sm text-slate-300">${esc(f.value)}</div>
                                 </div>
                             `).join('')}
                         </div>
@@ -393,24 +442,24 @@ DASHBOARD_HTML = """<!DOCTYPE html>
                     <div class="glass p-5 rounded-xl border-l-4 ${p.status === 'completed' ? 'border-l-emerald-500' : 'border-l-sky-500'}">
                         <div class="flex justify-between items-start mb-3">
                             <div>
-                                <div class="text-white font-bold text-lg">${p.title}</div>
-                                <div class="text-xs text-slate-500 mono">${p.id} · ${p.status}</div>
+                                <div class="text-white font-bold text-lg">${esc(p.title)}</div>
+                                <div class="text-xs text-slate-500 mono">${esc(p.id)} · ${esc(p.status)}</div>
                             </div>
                             <div class="px-2 py-1 rounded text-[10px] font-bold uppercase ${p.status === 'completed' ? 'bg-emerald-900/30 text-emerald-400' : 'bg-sky-900/30 text-sky-400'}">
-                                ${p.status}
+                                ${esc(p.status)}
                             </div>
                         </div>
-                        <div class="text-sm text-slate-400 mb-4 italic">"${p.task}"</div>
+                        <div class="text-sm text-slate-400 mb-4 italic">"${esc(p.task)}"</div>
                         <div class="space-y-2">
-                            ${p.steps.map((s, i) => {
-                                const isStepObj = typeof s === 'object';
+                            ${(p.steps || []).map((s, i) => {
+                                const isStepObj = s && typeof s === 'object';
                                 const desc = isStepObj ? s.description : s;
                                 const status = isStepObj ? s.status : 'pending';
                                 const color = status === 'completed' ? 'text-emerald-400' : 'text-slate-500';
                                 return `
                                     <div class="flex items-start gap-3 text-sm">
                                         <i class="fa-solid ${status === 'completed' ? 'fa-circle-check text-emerald-500' : 'fa-circle text-slate-700'} mt-1"></i>
-                                        <span class="${status === 'completed' ? 'text-slate-400 line-through' : 'text-slate-300'}">${desc}</span>
+                                        <span class="${status === 'completed' ? 'text-slate-400 line-through' : 'text-slate-300'}">${esc(desc)}</span>
                                     </div>
                                 `;
                             }).join('')}
