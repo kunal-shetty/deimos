@@ -11,11 +11,11 @@ Paths are relative to the task's sandbox directory and can't escape it.
 from __future__ import annotations
 
 import glob
-import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from evals.recording import Trace
+from tools.run_command import run_process
 
 
 @dataclass
@@ -56,6 +56,27 @@ class CheckResult:
 
 class CheckError(Exception):
     pass
+
+
+class LiveAccessError(Exception):
+    """The provider refuses this key, model or quota, so every other task would fail the same way."""
+
+
+_ACCESS_PROBLEMS = {
+    401: "the API key was rejected", 402: "the account is out of credit",
+    403: "the API key has no access to this model", 404: "the model was not found",
+    429: "still rate limited after several retries",
+}
+
+
+def access_error(e: Exception, client) -> str | None:
+    """A plain explanation if `e` is a provider error that retrying other tasks can't fix."""
+    status = getattr(getattr(e, "response", None), "status_code", None) or getattr(e, "status_code", None)
+    if status not in _ACCESS_PROBLEMS:
+        return None
+    provider = getattr(client, "provider", None)
+    return (f"{getattr(provider, 'label', 'the provider')}: {_ACCESS_PROBLEMS[status]} (HTTP {status}, "
+            f"model {getattr(client, 'model', '?')}, key from {getattr(provider, 'key_env', 'the environment')})")
 
 
 def _resolve(ctx: RunContext, rel: str) -> Path:
@@ -190,14 +211,11 @@ def _script_completed(ctx, c):
 
 
 def _command_passes(ctx, c):
-    try:
-        proc = subprocess.run(c["command"], shell=True, cwd=ctx.workdir, capture_output=True,
-                              text=True, timeout=c.get("timeout", 60))
-    except subprocess.TimeoutExpired:
+    code, stdout, stderr = run_process(c["command"], c.get("timeout", 60), cwd=ctx.workdir, shell=True)
+    if code is None:
         return False, f"`{c['command']}` timed out"
-    out = (proc.stdout + proc.stderr).strip()
-    tail = "\n".join(out.splitlines()[-8:])
-    return proc.returncode == 0, f"`{c['command']}` exited {proc.returncode}\n{tail}" if proc.returncode else ""
+    tail = "\n".join((stdout + stderr).strip().splitlines()[-8:])
+    return code == 0, f"`{c['command']}` exited {code}\n{tail}" if code else ""
 
 
 JUDGE_SYSTEM = ("You grade the work of an autonomous coding agent against a rubric. Be strict and "
@@ -221,13 +239,22 @@ def _llm_judge(ctx, c):
     if ctx.judge is None:
         raise CheckError("no judge model (llm_judge runs in live mode)")
     diff = "\n".join(f["diff"] for f in ctx.changed_files)[:12000] or "(no changes)"
-    data = ctx.judge.complete_json(system=JUDGE_SYSTEM, messages=[{"role": "user", "content": JUDGE_PROMPT.format(
-        task=ctx.task_prompt[:3000], rubric=c["rubric"], diff=diff, answer=ctx.final_text[:3000])}],
-        max_tokens=400)
+    try:
+        # Reasoning models spend part of max_tokens thinking before they write the JSON
+        data = ctx.judge.complete_json(system=JUDGE_SYSTEM, messages=[{"role": "user", "content": JUDGE_PROMPT.format(
+            task=ctx.task_prompt[:3000], rubric=c["rubric"], diff=diff, answer=ctx.final_text[:3000])}],
+            max_tokens=2000)
+    except Exception as e:
+        problem = access_error(e, ctx.judge)
+        if problem:
+            raise LiveAccessError(f"judge: {problem}") from e
+        raise CheckError(f"judge request failed: {type(e).__name__}: {e}")
     try:
         score = int(data.get("score"))
     except (TypeError, ValueError, AttributeError):
         raise CheckError(f"judge gave no score: {str(data)[:200]}")
+    if not 1 <= score <= 5:
+        raise CheckError(f"judge gave a score outside 1-5: {score}")
     ctx.scores.setdefault("judge", []).append(score)
     ok = score >= c.get("min_score", 4)
     return ok, f"judge scored {score}/5 (needs {c.get('min_score', 4)}): {data.get('reason', '')}"
@@ -272,6 +299,6 @@ def evaluate(check: dict, ctx: RunContext) -> CheckResult:
         return CheckResult(name, False, f"unknown check type {check.get('type')!r}")
     try:
         passed, detail = fn(ctx, check)
-    except (CheckError, KeyError, OSError) as e:
+    except (CheckError, KeyError, OSError, ValueError) as e:  # ValueError: a file that isn't UTF-8
         return CheckResult(name, False, f"check could not run: {type(e).__name__}: {e}")
     return CheckResult(name, bool(passed), "" if passed else detail)
