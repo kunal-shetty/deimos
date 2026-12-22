@@ -77,11 +77,12 @@ def _original(wt, rel: str) -> str | None:
 
 def evaluate_attempt(parent, attempt: Attempt, commands: list[str] | None = None):
     from agent.test_quality import analyze_file, is_test_file
-    from agent.verify import detect_commands, detect_lint_commands
+    from agent.verify import check_passed, detect_commands, detect_lint_commands
 
     wt = attempt.report.worktree
     if wt is None:
         return
+    wt.seal()  # what the checks write (reports, caches) isn't part of the attempt
     attempt.files = wt.changed_files()
     attempt.changed_lines = _changed_lines(wt)
     if not attempt.files:
@@ -90,8 +91,7 @@ def evaluate_attempt(parent, attempt: Attempt, commands: list[str] | None = None
         commands = parent.hooks.verify_commands() or (detect_commands(wt.path) + detect_lint_commands(wt.path))
     for command in commands:
         result = parent._execute_tool("run_command", {"command": command, "cwd": wt.path}, isolated=True)
-        ok = not result.startswith(("[exit", "Error", "Denied", "User declined"))
-        attempt.checks.append((command, ok))
+        attempt.checks.append((command, check_passed(command, result)))
     for rel in attempt.files:
         if is_test_file(rel):
             attempt.quality += analyze_file(os.path.join(wt.path, rel), _original(wt, rel))
@@ -116,6 +116,17 @@ def run_best_of_n(parent, task: str, n: int = 3) -> str:
     if not any(r.worktree for r in reports):
         return "Error: could not create worktrees for the attempts.\n\n" + "\n".join(r.summary for r in reports)
 
+    try:
+        return _keep_best(parent, reports)
+    finally:  # Ctrl+C while checking: don't leave worktrees behind
+        for report in reports:
+            merge_report(parent, report, apply=False)
+
+
+def _keep_best(parent, reports: list) -> str:
+    """Check every attempt, merge the winner and describe the result."""
+    from agent.subagent import merge_report
+
     attempts = [Attempt(r.label, r) for r in reports]
     parent.ui.info(f"Checking {len(attempts)} attempts...")
     for attempt in attempts:
@@ -137,7 +148,8 @@ def run_best_of_n(parent, task: str, n: int = 3) -> str:
 
     if winner is None:
         return "None of the attempts changed anything.\n\n" + "\n".join(lines)
-    verdict = ("all checks passed" if winner.all_passed
+    verdict = ("no checks were run, so nothing confirms it works" if not winner.checks
+               else "all checks passed" if winner.all_passed
                else "no attempt passed every check; kept the one that passed the most")
     failed = [c for c, ok in winner.checks if not ok]
     return (f"Kept {winner.label}: {verdict}.\n\n" + "\n".join(lines)
