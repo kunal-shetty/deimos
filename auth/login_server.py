@@ -13,7 +13,9 @@ from __future__ import annotations
 import json
 import secrets
 import socketserver
+import sys
 import threading
+import time
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -28,6 +30,11 @@ class _Server(ThreadingHTTPServer):
         # reverse-DNS query that can stall for many seconds on macOS. Nothing here needs it.
         socketserver.TCPServer.server_bind(self)
         self.server_name, self.server_port = self.server_address[:2]
+
+    def handle_error(self, request, client_address):
+        # A dropped browser connection shouldn't print a traceback in the terminal
+        if not isinstance(sys.exception(), ConnectionError):
+            super().handle_error(request, client_address)
 
 
 def run_login(auth: AuthManager, open_browser: bool = True, timeout: float = TIMEOUT_SECONDS,
@@ -48,7 +55,10 @@ def run_login(auth: AuthManager, open_browser: bool = True, timeout: float = TIM
         except Exception:
             pass
     try:
-        signed_in = done.wait(timeout)
+        deadline = time.monotonic() + timeout
+        # Short waits: on Windows, ctrl+c isn't delivered until a wait returns
+        while not (signed_in := done.wait(0.2)) and time.monotonic() < deadline:
+            pass
     except KeyboardInterrupt:
         signed_in = False
     finally:
@@ -80,11 +90,10 @@ def _handler(auth: AuthManager, token: str, done: threading.Event):
             if not self._host_ok() or self.path != f"/?t={token}":
                 self._send(404, b"Not found", "text/plain")
                 return
-            page = PAGE.replace("__TOKEN__", token)
-            if auth.is_authenticated() and auth.get_email():
-                page = page.replace("__CURRENT__", _escape(auth.get_email()))
-            else:
-                page = page.replace("__CURRENT__", "")
+            email = (auth.is_authenticated() and auth.get_email()) or ""
+            # A JavaScript string literal that can't close the <script> element
+            literal = json.dumps(email).replace("<", "\\u003c")
+            page = PAGE.replace("__TOKEN__", token).replace('"__CURRENT__"', literal)
             self._send(200, page.encode("utf-8"), "text/html; charset=utf-8")
 
         def do_POST(self):
@@ -94,6 +103,8 @@ def _handler(auth: AuthManager, token: str, done: threading.Event):
             try:
                 length = min(int(self.headers.get("Content-Length") or 0), 10_000)
                 body = json.loads(self.rfile.read(length) or b"{}")
+                if not isinstance(body, dict):
+                    raise ValueError("not an object")
                 email = str(body.get("email", "")).strip()
                 password = str(body.get("password", ""))
             except (ValueError, TypeError):
@@ -122,11 +133,6 @@ def _handler(auth: AuthManager, token: str, done: threading.Event):
                                  "message": f"We sent a confirmation link to {email}. Open it, then sign in here."})
 
     return Handler
-
-
-def _escape(text: str) -> str:
-    return (text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-            .replace('"', "&quot;").replace("'", "&#39;"))
 
 
 PAGE = """<!doctype html>
