@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass, field
+from pathlib import Path
 
 # Package registries and GitHub: enough to install dependencies and clone.
 DEFAULT_EGRESS = (
@@ -68,23 +69,50 @@ class SandboxPolicy:
                 f"secrets={len(self.secrets)} timeout={self.timeout}s")
 
 
-def load_policy(cwd: str | None = None, overrides: dict | None = None) -> SandboxPolicy:
+def settings_root(cwd: str | None = None) -> str:
+    """
+    The directory whose .deimos/settings.json governs `cwd`. A linked git
+    worktree (background jobs, sub-agents) has no copy of that uncommitted
+    file, so it falls back to the main checkout's instead of the defaults.
+    """
+    root = os.path.abspath(cwd or os.getcwd())
+    if os.path.isfile(os.path.join(root, ".deimos", "settings.json")):
+        return root
+    try:
+        link = Path(root, ".git").read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeDecodeError):
+        return root  # not a linked worktree
+    if not link.startswith("gitdir:"):
+        return root
+    git_dir = Path(root, link[len("gitdir:"):].strip())
+    if git_dir.parent.name == "worktrees" and git_dir.parent.parent.name == ".git":
+        return os.path.abspath(git_dir.parent.parent.parent)
+    return root
+
+
+def _strings(value) -> tuple[str, ...]:
+    if isinstance(value, str):  # "pypi.org" means one host, not eight characters
+        value = [value] if value.strip() else []
+    return tuple(str(v) for v in value or ())
+
+
+def load_policy(cwd: str | None = None, overrides: dict | None = None,
+                settings_cwd: str | None = None) -> SandboxPolicy:
+    """The policy for workspace `cwd`. `settings_cwd` reads the settings of another directory."""
     from settings import load_settings
-    raw = dict(load_settings(cwd).get("sandbox") or {})
+    raw = dict(load_settings(settings_root(settings_cwd or cwd)).get("sandbox") or {})
     raw.update(overrides or {})
     backend = str(raw.get("backend", "auto")).lower()
     if backend not in BACKENDS:
         backend = "auto"
-    mode = "ro" if str(raw.get("workspace", "rw")).lower() in ("ro", "read-only", "readonly") else "rw"
-    egress = raw.get("egress", list(DEFAULT_EGRESS))
-    if egress is None or egress is False:
-        egress = []
+    # Anything that isn't clearly read-write is read-only, so a typo can't widen access
+    mode = "rw" if str(raw.get("workspace", "rw")).strip().lower() in ("rw", "read-write", "readwrite") else "ro"
     return SandboxPolicy(
         workspace=os.path.abspath(cwd or os.getcwd()),
         backend=backend,
         workspace_mode=mode,
-        egress=tuple(str(h) for h in egress),
-        secrets=tuple(str(s) for s in raw.get("secrets") or ()),
+        egress=_strings(raw.get("egress", DEFAULT_EGRESS)),
+        secrets=_strings(raw.get("secrets")),
         image=str(raw.get("image") or "python:3.12-slim"),
         runtime=raw.get("runtime") or None,
         timeout=int(raw.get("timeout") or 120),
