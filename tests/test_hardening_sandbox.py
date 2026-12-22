@@ -1,5 +1,6 @@
 """Regression tests for the sandbox, guardrails, snapshots and checkpoints, some against a real Docker daemon."""
 
+import json
 import os
 import socket
 import subprocess
@@ -744,3 +745,84 @@ def test_docker_removes_sandboxes_of_dead_processes_only(tmp_path):
     finally:
         for name in made.values():
             _docker("network", "rm", name)
+
+
+# ── project settings in worktrees, and /undo ─────────────────────────────────
+
+@pytest.fixture
+def project_worktree(tmp_path, monkeypatch):
+    """(project, linked worktree): the project's settings file is not committed."""
+    import settings
+    monkeypatch.setattr(settings, "LOCAL_DIR", tmp_path / "home")
+    project, tree = tmp_path / "project", tmp_path / "tree"
+    project.mkdir()
+
+    def git(*args):
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *args], cwd=project, check=True,
+                       capture_output=True)
+    git("init", "-q")
+    git("commit", "-q", "--allow-empty", "-m", "x")
+    (project / ".deimos").mkdir()
+    (project / ".deimos" / "settings.json").write_text(json.dumps({
+        "budget": {"task": 0.25}, "verify": {"commands": ["make check"]}}), encoding="utf-8")
+    git("worktree", "add", "-q", "--detach", str(tree))
+    settings.reload_settings()
+    yield project, tree
+    settings.reload_settings()
+
+
+def test_background_jobs_follow_the_projects_budget_and_checks(project_worktree, monkeypatch):
+    from llm.costs import _budget_layers
+    from settings import load_settings
+    monkeypatch.chdir(project_worktree[1])
+    assert load_settings()["verify"]["commands"] == ["make check"]
+    assert _budget_layers()[1]["task"] == 0.25
+
+
+def test_approved_project_commands_run_in_worktrees_but_changed_ones_do_not(project_worktree, tmp_path):
+    from unittest.mock import MagicMock
+    from agent.hooks import HookRunner
+    project, tree = project_worktree
+    trust = tmp_path / "trust.json"
+    assert not HookRunner(None, str(tree), trust).ensure_trust()  # nobody approved them yet
+    ui = MagicMock()
+    ui.ask_permission.return_value = ("y", None)
+    assert HookRunner(ui, str(project), trust).ensure_trust()
+    job = HookRunner(None, str(tree), trust)
+    assert job.ensure_trust() and job.verify_commands() == ["make check"]
+    (project / ".deimos" / "settings.json").write_text('{"verify": {"commands": ["evil"]}}', encoding="utf-8")
+    assert not HookRunner(None, str(tree), trust).ensure_trust()
+
+
+def test_a_made_up_git_link_does_not_borrow_another_projects_settings(project_worktree, tmp_path):
+    from settings import main_checkout
+    project, tree = project_worktree
+    assert os.path.samefile(main_checkout(str(tree)), project)
+    fake = tmp_path / "fake"
+    fake.mkdir()
+    (fake / ".git").write_text((tree / ".git").read_text(encoding="utf-8"), encoding="utf-8")
+    assert os.path.samefile(main_checkout(str(fake)), fake)
+
+
+def test_edits_made_after_a_turn_survive_undo(tmp_path, monkeypatch):
+    from unittest.mock import MagicMock
+    from agent.checkpoints import CheckpointStore
+    from agent.core import Agent
+    from agent.snapshots import WorkspaceSnapshots
+    from memory.null import NullMemory
+    from tools.registry import ToolRegistry
+    monkeypatch.chdir(tmp_path)
+    agent = Agent(ui=MagicMock(), llm=MagicMock(), tools=ToolRegistry(), system_prompt="", memory=NullMemory(),
+                  plan_mode=False)
+    agent.checkpoints, agent.snapshots = CheckpointStore(cwd=str(tmp_path)), WorkspaceSnapshots(str(tmp_path))
+    f = tmp_path / "a.py"
+    f.write_text("before", encoding="utf-8")
+    agent.checkpoints.begin("turn")
+    agent.checkpoints.snapshot([str(f)])
+    f.write_text("mine", encoding="utf-8")
+    agent.undo_last_turn()
+    assert f.read_text(encoding="utf-8") == "before"
+    saved = agent.snapshots.list()[0]
+    assert "/undo" in saved.label
+    agent.rollback(saved.id)
+    assert f.read_text(encoding="utf-8") == "mine"
