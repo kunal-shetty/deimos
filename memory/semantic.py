@@ -7,6 +7,7 @@ semantic_memories with confidence/frequency tracking.
 """
 
 from llm.client import fast_llm, parse_json_text
+from memory.redact import clean_fact
 from memory.supabase_client import get_client
 from memory.episodic import _messages_to_transcript
 
@@ -44,7 +45,7 @@ class SemanticMemory:
 
         facts = self._extract_facts(transcript)
         for fact in facts:
-            self._merge_fact(fact["key"], fact["value"], fact.get("confidence", 0.75))
+            self._merge_fact(fact["key"], fact["value"], fact["confidence"])
 
     def get_all_facts(self) -> list[dict]:
         """Return all stored facts for this user, ordered by confidence."""
@@ -75,10 +76,7 @@ class SemanticMemory:
             return []
         if not isinstance(facts, list):
             return []
-        return [
-            f for f in facts
-            if isinstance(f, dict) and "key" in f and "value" in f
-        ]
+        return [c for f in facts if isinstance(f, dict) and (c := clean_fact(f))]
 
     def _merge_fact(self, key: str, value: str, confidence: float):
         """
