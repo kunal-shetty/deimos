@@ -595,3 +595,48 @@ def test_browser_blocks_a_private_subresource_but_reports_the_page(check, tmp_pa
 def test_browser_missing_chromium_says_how_to_install(check, tmp_path, monkeypatch):
     monkeypatch.setenv("PLAYWRIGHT_BROWSERS_PATH", str(tmp_path / "none"))
     assert "playwright install chromium" in check("http://localhost/")
+
+
+# ── files on another drive (Windows: os.path.relpath raises ValueError) ──────
+
+@pytest.fixture
+def other_drive(tmp_path, monkeypatch):
+    """A folder that behaves as if it were on another drive than the project."""
+    project, other = tmp_path / "project", tmp_path / "other"
+    project.mkdir()
+    other.mkdir()
+    monkeypatch.chdir(project)
+    real = os.path.relpath
+
+    def relpath(path, start=os.curdir):
+        if (str(other) in os.path.abspath(path)) != (str(other) in os.path.abspath(start)):
+            raise ValueError("path is on mount 'C:', start on mount 'D:'")
+        return real(path, start)
+    monkeypatch.setattr(os.path, "relpath", relpath)
+    return other
+
+
+def test_deleted_test_file_on_another_drive_is_flagged(other_drive):
+    from agent.test_quality import analyze_file
+    path = str(other_drive / "test_gone.py")
+    found = analyze_file(path, "def test_f():\n    assert f(2) == 4\n")
+    assert [(f.path, f.problem) for f in found] == [(path, "was deleted")]
+
+
+def test_undo_reports_files_on_another_drive(other_drive):
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+    from commands.builtin import UndoCommand
+    path, new = str(other_drive / "a.py"), str(other_drive / "b.py")
+    state = MagicMock()
+    state.agent.undo_last_turn.return_value = SimpleNamespace(
+        restored=[path], deleted=[new], failed=[], checkpoint=SimpleNamespace(label="x"))
+    UndoCommand().run("", state)
+    said = [c.args[0] for c in state.ui.success.call_args_list]
+    assert said == [f"Restored {path}", f"Deleted {new} (created by the agent)"]
+
+
+def test_list_symbols_of_a_file_on_another_drive(other_drive):
+    from tools.code_index import ListSymbolsTool
+    (other_drive / "m.py").write_text("def far_away():\n    pass\n", encoding="utf-8")
+    assert "far_away" in ListSymbolsTool().run(str(other_drive / "m.py"))
