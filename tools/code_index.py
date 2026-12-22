@@ -20,6 +20,7 @@ import json
 import os
 import re
 import threading
+import warnings
 from dataclasses import asdict, dataclass
 
 from .base import BaseTool
@@ -93,8 +94,10 @@ class Symbol:
 
 def parse_python(source: str, path: str) -> list[Symbol]:
     try:
-        tree = ast.parse(source)
-    except (SyntaxError, ValueError):
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")  # the project's own SyntaxWarnings would land in the UI
+            tree = ast.parse(source)
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
         return []
     out: list[Symbol] = []
 
@@ -195,7 +198,7 @@ class CodeIndex:
             self._load()
             start = os.path.abspath(start or self.root)
             if os.path.isfile(start):
-                files = [start]
+                files = [start] if os.path.splitext(start)[1].lower() in LANG_BY_EXT else []
             else:
                 files = list(self._walk(start))
             seen, parsed = set(), 0
