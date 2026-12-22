@@ -249,7 +249,10 @@ def analyze_file(path: str, old: str | None = None) -> list[Finding]:
         new = ""  # the whole test file was deleted
     except (OSError, UnicodeDecodeError):
         return []
-    shown = os.path.relpath(path) if os.path.isabs(path) else path
+    try:
+        shown = os.path.relpath(path)
+    except ValueError:  # another drive on Windows
+        shown = path
     if PY_TEST_FILE.search(path):
         return analyze_python(shown, new, old)
     if JS_TEST_FILE.search(path):
