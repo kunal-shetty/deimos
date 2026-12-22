@@ -16,14 +16,15 @@ from __future__ import annotations
 
 import json
 import os
+import secrets
 import subprocess
 import sys
 import tempfile
 import threading
 
 from .base import BaseTool
+from .run_command import kill_tree
 
-MARKER = "\x1eDEIMOS_RPC "
 TIMEOUT_SECONDS = 120
 MAX_CALLS = 100
 OUTPUT_LIMIT = 20000
@@ -31,9 +32,12 @@ BLOCKED = {"run_tool_script", "delegate", "best_of_n", "load_tools"}
 _ENV_KEEP = ("PATH", "PATHEXT", "SYSTEMROOT", "SYSTEMDRIVE", "COMSPEC", "WINDIR", "TEMP", "TMP", "HOME",
              "USERPROFILE", "LANG", "LC_ALL")
 
+# Requests start with a marker that is random per run: file content the script
+# prints can't contain it, so it can't pass itself off as a tool call.
 PRELUDE = r'''
 import json as _json, sys as _sys
 _out = _sys.stdout
+_marker = "__MARKER__"   # not inline below: a traceback would print that line
 class _ToolError(Exception):
     pass
 class _Tools:
@@ -41,7 +45,7 @@ class _Tools:
         if name.startswith("_"):
             raise AttributeError(name)
         def call(**kwargs):
-            _out.write("\x1eDEIMOS_RPC " + _json.dumps({"tool": name, "args": kwargs}) + "\n")
+            _out.write(_marker + _json.dumps({"tool": name, "args": kwargs}) + "\n")
             _out.flush()
             reply = _json.loads(_sys.stdin.readline() or '{"error": "Deimos closed the connection"}')
             if "error" in reply:
@@ -77,25 +81,27 @@ class RunToolScriptTool(BaseTool):
         self.agent = agent
 
     def run(self, code: str) -> str:
+        marker = f"[deimos-rpc {secrets.token_hex(16)}] "
         fd, path = tempfile.mkstemp(prefix="deimos-script-", suffix=".py")
         with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(PRELUDE + "\n" + code)
+            f.write(PRELUDE.replace("__MARKER__", marker) + "\n" + code)
         env = {k: os.environ[k] for k in _ENV_KEEP if k in os.environ}
         env.update(PYTHONIOENCODING="utf-8", PYTHONUNBUFFERED="1", PYTHONDONTWRITEBYTECODE="1")
         proc = subprocess.Popen([sys.executable, "-I", path], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                 stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace",
-                                env=env, cwd=os.getcwd(), bufsize=1)
+                                env=env, cwd=os.getcwd(), bufsize=1, start_new_session=os.name != "nt")
         expired = threading.Event()
-        timer = threading.Timer(TIMEOUT_SECONDS, lambda: (expired.set(), proc.kill()))
+        timer = threading.Timer(TIMEOUT_SECONDS, lambda: (expired.set(), kill_tree(proc)))
         timer.start()
         output, calls = [], 0
         try:
             for line in proc.stdout:
-                if not line.startswith(MARKER):
-                    output.append(line)
+                before, found, request = line.partition(marker)  # may follow print(..., end="")
+                output.append(before)
+                if not found:
                     continue
                 calls += 1
-                reply = self._handle(line[len(MARKER):], calls)
+                reply = self._handle(request, calls)
                 try:
                     proc.stdin.write(json.dumps(reply) + "\n")
                     proc.stdin.flush()
@@ -104,6 +110,8 @@ class RunToolScriptTool(BaseTool):
             proc.wait()
         finally:
             timer.cancel()
+            if proc.poll() is None:
+                kill_tree(proc)
             try:
                 os.remove(path)
             except OSError:
