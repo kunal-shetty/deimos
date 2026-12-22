@@ -1,5 +1,5 @@
 import os
-from .base import BaseTool, FileChange
+from .base import BaseTool, FileChange, main_newline, read_raw, write_raw
 
 
 class WriteFileTool(BaseTool):
@@ -44,11 +44,19 @@ class WriteFileTool(BaseTool):
     def run(self, path: str, content: str) -> str:
         try:
             os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-            with open(path, "w", encoding="utf-8") as f:
-                f.write(content)
+            write_raw(path, self._with_existing_newlines(path, content))
             lines = content.count("\n") + 1
             return f"Written: {path} ({lines} lines)"
         except PermissionError:
             return f"Error: Permission denied: {path}"
         except Exception as e:
             return f"Error writing file: {e}"
+
+    @staticmethod
+    def _with_existing_newlines(path: str, content: str) -> str:
+        """read_file shows CRLF as LF, so a rewrite of a CRLF file has to put CRLF back."""
+        try:
+            crlf = main_newline(read_raw(path)) == "\r\n"
+        except (OSError, UnicodeDecodeError):
+            return content
+        return content.replace("\r\n", "\n").replace("\n", "\r\n") if crlf else content
