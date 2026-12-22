@@ -4,6 +4,8 @@ Layered settings for behaviour that varies per user or per project.
 Precedence (later wins): built-in defaults < ~/.deimos/settings.json
 < <project>/.deimos/settings.json. Nested objects are merged key by key,
 so a project file only needs the keys it changes. Secrets stay in .env.
+In a linked git worktree (background jobs, sub-agents) without its own file,
+the project is the main checkout.
 """
 
 import copy
@@ -41,12 +43,43 @@ DEFAULTS = {
 _cache: dict[str, dict] = {}
 
 
+def main_checkout(cwd: str | None = None) -> str:
+    """The main checkout if `cwd` is the top of a linked git worktree, else `cwd` itself."""
+    root = os.path.abspath(cwd or os.getcwd())
+    try:
+        link = Path(root, ".git").read_text(encoding="utf-8").strip()  # a directory in a normal checkout
+        if not link.startswith("gitdir:"):
+            return root
+        git_dir = Path(root, link[len("gitdir:"):].strip())
+        # git records the link in both directions; a copied or made-up .git file has no way back
+        back = Path(git_dir, "gitdir").read_text(encoding="utf-8").strip()
+        if not os.path.samefile(os.path.join(git_dir, back), os.path.join(root, ".git")):
+            return root
+    except (OSError, ValueError):
+        return root
+    if git_dir.parent.name == "worktrees" and git_dir.parent.parent.name == ".git":
+        return os.path.abspath(git_dir.parent.parent.parent)
+    return root
+
+
+def settings_root(cwd: str | None = None) -> str:
+    """
+    The directory whose .deimos/settings.json governs `cwd`. A linked worktree
+    has no copy of that file if it isn't committed: use the main checkout's
+    instead of falling back to the defaults.
+    """
+    root = os.path.abspath(cwd or os.getcwd())
+    if os.path.isfile(os.path.join(root, ".deimos", "settings.json")):
+        return root
+    return main_checkout(root)
+
+
 def load_settings(cwd: str | None = None) -> dict:
     """Return the merged settings for a project directory (cached per directory)."""
     root = os.path.abspath(cwd or os.getcwd())
     if root not in _cache:
         merged = copy.deepcopy(DEFAULTS)
-        for path in (LOCAL_DIR / "settings.json", Path(root) / ".deimos" / "settings.json"):
+        for path in (LOCAL_DIR / "settings.json", Path(settings_root(root)) / ".deimos" / "settings.json"):
             _deep_merge(merged, _read(path))
         _cache[root] = merged
     return _cache[root]
@@ -54,7 +87,7 @@ def load_settings(cwd: str | None = None) -> dict:
 
 def load_layers(cwd: str | None = None) -> tuple[dict, dict, Path]:
     """(user settings, project settings, project settings path), unmerged and without defaults."""
-    project_file = Path(os.path.abspath(cwd or os.getcwd())) / ".deimos" / "settings.json"
+    project_file = Path(settings_root(cwd)) / ".deimos" / "settings.json"
     return _read(LOCAL_DIR / "settings.json"), _read(project_file), project_file
 
 
