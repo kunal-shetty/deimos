@@ -15,11 +15,13 @@ from __future__ import annotations
 
 import os
 import queue
+import subprocess
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
-from agent.context import Context
+from agent.context import MAX_TRUNCATIONS, TRUNCATED_NOTE, Context, bad_arguments
+from agent.untrusted import failure_text
 from tools.base import BaseTool
 
 MAX_SUB_ITERATIONS = 20
@@ -73,15 +75,29 @@ class PromptBroker:
 
     def __init__(self):
         self._requests: queue.Queue = queue.Queue()
+        self._lock = threading.Lock()
+        self._closed = False
 
     def ask(self, fn, *args, **kwargs):
         """Called from a worker: block until the main thread has run fn(*args, **kwargs)."""
         done, box = threading.Event(), {}
-        self._requests.put((fn, args, kwargs, box, done))
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("interrupted by the user")
+            self._requests.put((fn, args, kwargs, box, done))
         done.wait()
         if "error" in box:
             raise box["error"]
         return box["value"]
+
+    def close(self):
+        """Stop answering: fail waiting prompts and later ones, so no worker blocks forever."""
+        with self._lock:
+            self._closed = True
+            while not self._requests.empty():
+                *_, box, done = self._requests.get_nowait()
+                box["error"] = RuntimeError("interrupted by the user")
+                done.set()
 
     def serve(self, futures, before=None, after=None):
         """Called on the main thread: answer prompts until every future is done."""
@@ -97,9 +113,9 @@ class PromptBroker:
             except BaseException as e:  # hand Ctrl+C and errors back to the worker
                 box["error"] = e
             finally:
+                done.set()  # first: `after` may raise (Ctrl+C) and the worker is waiting
                 if after:
                     after()
-                done.set()
 
 
 class SubAgentUI:
@@ -180,28 +196,43 @@ class SubAgent:
         ctx.add_user(self.task)
         schemas = [s for s in self.parent.tools.all_schemas() if s["name"] not in blocked]
         last_text = ""
+        truncations = 0
         try:
             for _ in range(MAX_SUB_ITERATIONS):
                 if self.stop.is_set():
                     return self._report("Stopped before finishing. " + last_text, ok=False)
-                ctx.truncate(limit_tokens=SUB_CONTEXT_TOKENS)
+                if ctx.truncate(limit_tokens=SUB_CONTEXT_TOKENS):
+                    # the task was the first message, so it is the first thing trimmed
+                    ctx.set_transient("task", f"## Your task (older messages were trimmed)\n{self.task}")
                 response = self.llm.complete(system=ctx.system_prompt, messages=ctx.messages, tools=schemas)
                 ctx.add_assistant(response["raw_content"])
                 last_text = response["text"] or last_text
+                truncations = truncations + 1 if response.get("truncated") else 0
+                if 0 < truncations <= MAX_TRUNCATIONS:
+                    ctx.add_user(TRUNCATED_NOTE)
+                    continue
                 if not response["tool_calls"]:
                     return self._report(last_text.strip() or "(no report)")
                 for call in response["tool_calls"]:
                     self.ui.tool_call(call["name"], call["inputs"])
                     if call["name"] in blocked:
                         result = f"Error: {call['name']} isn't available to sub-agents."
+                    elif bad_arguments(call):
+                        result = bad_arguments(call)
                     elif self.worktree is not None:
-                        result = self.parent._execute_tool(
-                            call["name"], self.worktree.rebase_inputs(call["name"], call["inputs"]),
-                            ui=self.ui, owner=self.label, isolated=True)
+                        inputs = self.worktree.rebase_inputs(call["name"], call["inputs"])
+                        result = self.parent._execute_tool(call["name"], inputs, ui=self.ui, owner=self.label,
+                                                           isolated=True)
+                        tool = self.parent.tools.get(call["name"])
+                        if tool is not None and tool.kind == "edit" and not result.startswith(("Error", "Denied", "User")):
+                            self.worktree.touched.update(os.path.abspath(p) for p in tool.target_paths(**inputs))
                     else:
                         result = self.parent._execute_tool(call["name"], call["inputs"], ui=self.ui, owner=self.label)
-                    self.ui.tool_result(result)
+                    self.ui.tool_result(failure_text(result))
                     ctx.add_tool_result(call["id"], result)
+        except KeyboardInterrupt:  # Ctrl+C at one of this worker's prompts stops them all
+            self.stop.set()
+            return self._report("Stopped by the user. " + last_text, ok=False)
         except Exception as e:
             return self._report(f"Failed: {e}. Last progress: {last_text}", ok=False)
         return self._report(f"Stopped after {MAX_SUB_ITERATIONS} steps without finishing. Last progress: {last_text}",
@@ -243,20 +274,43 @@ def run_subagents(parent, tasks: list[dict], max_parallel: int, worktrees: bool 
         import os
         try:
             base = capture_tree(os.getcwd())
-            trees = [Worktree.create(os.getcwd(), label, base=base) for label in labels]
+            for i, label in enumerate(labels):  # one by one, so a failure can remove the earlier ones
+                trees[i] = Worktree.create(os.getcwd(), label, base=base)
             for wt in trees:
                 parent.permissions.guardrails.add_alias(wt.path)
-        except (WorktreeError, OSError) as e:
-            for wt in trees:
-                if wt is not None:
-                    wt.remove()
+        except (WorktreeError, OSError, subprocess.SubprocessError) as e:
+            _discard(parent, trees)
             trees = [None] * len(tasks)
             parent.ui.info(f"Couldn't create worktrees ({e}); sub-agents will share the working tree.")
+        except BaseException:
+            _discard(parent, trees)
+            raise
 
     agents = [
         SubAgent(parent, label, str(t["task"]), SubAgentUI(parent.ui, label, broker, lock), stop, client, wt)
         for label, t, client, wt in zip(labels, tasks, clients, trees)
     ]
+    reports: list[SubAgentReport] = []
+    try:
+        futures = _run_all(parent, agents, clients, broker, stop, max_parallel)
+        for agent, future in zip(agents, futures):
+            if future.cancelled():
+                reports.append(agent._report("Cancelled before it started.", ok=False))
+            else:
+                reports.append(future.result())
+        if merge:
+            for report in reports:
+                merge_report(parent, report)
+    except BaseException:  # e.g. a second Ctrl+C: leave no worktrees behind, except ones already handled
+        handled = {r.label for r in reports if r.worktree is None}
+        _discard(parent, [a.worktree for a in agents if a.label not in handled])
+        raise
+    return reports
+
+
+def _run_all(parent, agents: list[SubAgent], clients: list, broker: PromptBroker, stop: threading.Event,
+             max_parallel: int) -> list:
+    """Run every sub-agent to the end, answering their prompts here. Returns their futures, all done."""
     message = f"Running {len(agents)} sub-agent{'s' if len(agents) != 1 else ''}"
     parent.ui.thinking(message)
     pool = ThreadPoolExecutor(max_workers=max(1, min(max_parallel, len(agents))))
@@ -269,23 +323,21 @@ def run_subagents(parent, tasks: list[dict], max_parallel: int, worktrees: bool 
         for f in futures:
             f.cancel()
     finally:
+        broker.close()
         pool.shutdown(wait=True)
         parent.ui._stop_spinner()
         parent.claims = None
         for client in clients:  # count sub-agent usage in the session totals
             parent.llm.total_input_tokens += client.total_input_tokens
             parent.llm.total_output_tokens += client.total_output_tokens
+    return futures
 
-    reports = []
-    for agent, future in zip(agents, futures):
-        if future.cancelled():
-            reports.append(agent._report("Cancelled before it started.", ok=False))
-        else:
-            reports.append(future.result())
-    if merge:
-        for report in reports:
-            merge_report(parent, report)
-    return reports
+
+def _discard(parent, trees: list):
+    for wt in trees:
+        if wt is not None:
+            parent.permissions.guardrails.remove_alias(wt.path)
+            wt.remove()
 
 
 def merge_report(parent, report: SubAgentReport, apply: bool = True):
@@ -295,13 +347,17 @@ def merge_report(parent, report: SubAgentReport, apply: bool = True):
         return
     keep = False
     if apply:
+        changed = []
         try:
+            changed = [os.path.abspath(os.path.join(wt.main_root, p)) for p in wt.changed_files()]
+            if changed:  # as before any edit: /undo, rollback and the test-gaming check need the originals
+                parent.checkpoints.snapshot(changed)
+                parent._snapshot_before("delegate", {}, every_call=False)
             ok, detail = wt.apply_to_main()
         except Exception as e:
             ok, detail = False, str(e)
         if ok:
             report.summary += f"\n\n[Merged from worktree: {detail}]"
-            changed = [os.path.join(wt.main_root, p) for p in wt.changed_files()]
             with parent._edits_lock:
                 parent._turn_edits.update(changed)
                 parent._unverified.update(changed)
