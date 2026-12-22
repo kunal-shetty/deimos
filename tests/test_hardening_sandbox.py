@@ -166,6 +166,19 @@ def test_link_out_of_the_project_asks(tmp_path):
     assert rails.evaluate("write_file", {"path": "vendor/x"}, ["vendor/x"], "edit").action == "ask"
 
 
+def test_links_inside_a_worktree_follow_the_same_rules(tmp_path):
+    root, tree, other = tmp_path / "project", tmp_path / "wt", tmp_path / "other"
+    for d in (root, tree, other, tree / ".git"):
+        d.mkdir()
+    _link(tree / "vendor", other)
+    _link(tree / "meta", tree / ".git")
+    rails = Guardrails(root=str(root))
+    rails.add_alias(str(tree))
+    for path, action in (("vendor/new/x", "ask"), ("meta/config", "deny"), ("src/new.py", None)):
+        full = str(tree / path)  # none of these files exist yet
+        assert rails.evaluate("write_file", {"path": full}, [full], "edit").action == action
+
+
 @windows_only
 @pytest.mark.parametrize("name", [".deimos/settings.json::$DATA", ".DEIMOS\\SETTINGS.JSON"])
 def test_windows_spellings_are_denied(rails, tmp_path, name):
