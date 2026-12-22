@@ -116,7 +116,7 @@ class Plan:
         lines = [f"# {self.title}", "", f"**Task:** {self.task}", "", f"**Status:** {self.status}", "", "## Workflow Steps", ""]
         for step in self.steps:
             deps = f" (depends on: {', '.join(step.dependencies)})" if step.dependencies else ""
-            lines.append(f"- [{step.status.value}] {step.description}{deps}")
+            lines.append(f"- [{step.status.value}] {step.id}: {step.description}{deps}")
         return "\n".join(lines) + "\n"
 
 
@@ -173,13 +173,13 @@ class Planner:
             Step(
                 id=str(s.get("id", f"s{i + 1}")),
                 description=s.get("description", "No description"),
-                dependencies=[str(d) for d in s.get("dependencies", [])],
+                dependencies=[str(d) for d in s.get("dependencies") or []],
             )
             for i, s in enumerate(steps_data) if isinstance(s, dict)
         ]
         if not steps:
             return None
-        return Plan(title=data.get("title", "Untitled plan"), steps=steps, task=task)
+        return Plan(title=data.get("title") or "Untitled plan", steps=steps, task=task)
 
     def _clarifying_questions(self, task: str) -> list[str]:
         from llm.client import fast_llm
