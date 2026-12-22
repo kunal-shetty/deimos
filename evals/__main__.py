@@ -3,12 +3,12 @@ Command line for the eval harness.
 
     python -m evals list
     python -m evals run [--mode scripted|live] [--task ID ...] [--json out.json] [--judge-model M] [-v]
-                        [--repeat N] [--price-in USD --price-out USD]
+                        [--repeat N] [--budget USD]
     python -m evals compare before.json after.json
     python -m evals serve [--host 127.0.0.1] [--port 8421]
 
 `run` exits 1 if any task fails or errors, so it can gate CI, and 2 if it
-could not run (bad API key, unknown model or task).
+could not finish (bad API key, unknown model or task, budget used up).
 """
 
 from __future__ import annotations
@@ -18,8 +18,9 @@ import json
 import sys
 
 from evals.checks import LiveAccessError
-from evals.runner import cost_usd, live_available, live_key_name, pass_rates, run_suite, summarize
+from evals.runner import live_available, live_key_name, pass_rates, run_suite, summarize
 from evals.tasks import SUITE
+from llm.costs import format_usd, parse_usd
 
 GREEN, RED, DIM, RESET = "\033[32m", "\033[31m", "\033[2m", "\033[0m"
 
@@ -43,8 +44,10 @@ def _cmd_run(args) -> int:
     if args.repeat < 1:
         print("--repeat must be at least 1", file=sys.stderr)
         return 2
-    if (args.price_in is None) != (args.price_out is None):
-        print("give both --price-in and --price-out", file=sys.stderr)
+    try:
+        budget = None if args.budget is None else parse_usd(args.budget)
+    except ValueError as e:
+        print(f"--budget: {e}", file=sys.stderr)
         return 2
     for stream in (sys.stdout, sys.stderr):  # model output may not fit a Windows console's encoding
         if hasattr(stream, "reconfigure"):
@@ -52,17 +55,11 @@ def _cmd_run(args) -> int:
 
     results = []
 
-    def finish_summary() -> dict:
-        summary = summarize(results)
-        if args.price_in is not None:
-            summary["cost_usd"] = cost_usd(summary, args.price_in, args.price_out)
-        return summary
-
     def show(r):
         results.append(r)
         if args.json:  # after every task, so an interrupted run keeps what it paid for
             with open(args.json, "w", encoding="utf-8") as f:
-                json.dump({"mode": args.mode, "model": args.model, "summary": finish_summary(), "results": results},
+                json.dump({"mode": args.mode, "model": args.model, "summary": summarize(results), "results": results},
                           f, indent=2)
         colour = {"passed": GREEN, "failed": RED, "error": RED}.get(r["status"], DIM)
         m = r["metrics"]
@@ -82,18 +79,19 @@ def _cmd_run(args) -> int:
     stopped = None
     try:
         run_suite(args.task or None, mode=args.mode, model=args.model, on_result=show,
-                  judge_model=args.judge_model, repeat=args.repeat)
+                  judge_model=args.judge_model, repeat=args.repeat, budget=budget)
     except LiveAccessError as e:
         stopped = str(e)
     except KeyboardInterrupt:
         stopped = "interrupted"
-    summary = finish_summary()
+    summary = summarize(results)
     rate = "n/a" if summary["pass_rate"] is None else f"{summary['pass_rate']:.0%}"
     judge = f", judge mean {summary['judge_mean']}/5" if summary.get("judge_mean") is not None else ""
     print(f"\n{summary['passed']}/{summary['ran']} passed ({rate}){judge}, {summary['skipped']} skipped, "
           f"{summary['input_tokens']} input + {summary['output_tokens']} output tokens, {summary['duration_s']}s")
-    if "cost_usd" in summary:
-        print(f"cost: about ${summary['cost_usd']:.4f} (before cached-input discounts)")
+    if args.mode == "live":
+        cost = summary["cost_usd"]
+        print("cost: " + ("unknown (no price for this model)" if cost is None else f"about {format_usd(cost)}"))
     for cat, c in sorted(summary.get("by_category", {}).items()):
         print(f"  {cat:<12} {c['passed']}/{c['ran']}")
     if args.repeat > 1:
@@ -126,6 +124,7 @@ def compare(before: dict, after: dict) -> str:
             ("passed", f"{sa['passed']}/{sa['ran']}", f"{sb['passed']}/{sb['ran']}"),
             ("judge mean", fmt(sa.get("judge_mean")), fmt(sb.get("judge_mean"))),
             ("tokens", str(sa["input_tokens"] + sa["output_tokens"]), str(sb["input_tokens"] + sb["output_tokens"])),
+            ("cost", *(fmt(s.get("cost_usd")) for s in (sa, sb))),
             ("seconds", str(sa["duration_s"]), str(sb["duration_s"]))]
     lines = [f"{'':<12} {'before':>12} {'after':>12}"] + [f"{n:<12} {a:>12} {b:>12}" for n, a, b in rows]
     old, new = _outcomes(before["results"]), _outcomes(after["results"])
@@ -166,8 +165,7 @@ def main(argv: list[str] | None = None) -> int:
     run.add_argument("-v", "--verbose", action="store_true", help="show check details for passing tasks too")
     run.add_argument("--judge-model", help="live mode: model for llm_judge checks (default: the main model)")
     run.add_argument("--repeat", type=int, default=1, help="run every task this many times and report pass rates")
-    run.add_argument("--price-in", type=float, help="USD per million input tokens, to report the cost")
-    run.add_argument("--price-out", type=float, help="USD per million output tokens")
+    run.add_argument("--budget", metavar="USD", help="live mode: stop the whole run once it has cost this much")
     run.set_defaults(fn=_cmd_run)
 
     cmp_ = sub.add_parser("compare", help="compare two saved runs (from run --json)")
