@@ -7,6 +7,7 @@ import sys
 
 from commands.base import Command, AppState
 from agent.core import Agent
+from llm.costs import METER
 from memory.manager import MemoryManager
 from memory.conversation import ConversationStore
 
@@ -166,6 +167,7 @@ class StatusCommand(Command):
             "Fast model": _fast_model_name(),
             "Decisions": _decider_status(),
             "Session tokens": f"↑{state.llm.total_input_tokens} ↓{state.llm.total_output_tokens}",
+            "Session cost": METER.progress("session"),
             "Permission mode": agent.permissions.mode,
             "Plan mode": "on" if agent.plan_mode else "off",
             "Verbose": "on" if state.ui.verbose else "off",
