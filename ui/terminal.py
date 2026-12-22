@@ -551,8 +551,9 @@ class Spinner:
 
     FRAMES = ["·", "✢", "✶", "✻", "✽", "✻", "✶", "✢"]
 
-    def __init__(self, message="Thinking", prefix: str = ""):
+    def __init__(self, message="Thinking", prefix: str = "", note=None):
         self._message = message
+        self._note = note  # called on every frame for a live extra, e.g. the cost so far
         self._prefix = prefix
         self._start = time.time()
         self._stop = threading.Event()
@@ -568,9 +569,10 @@ class Spinner:
                 (WHITE if abs(i - pos) <= 1 else ACCENT) + ch for i, ch in enumerate(self._message + "…")
             )
             elapsed = time.time() - self._start
+            note = self._note() if self._note else None
             sys.stdout.write(
                 f"\r{self._prefix}{ACCENT}{frame}{RESET} {text}{RESET} "
-                f"{GREY}({elapsed:.0f}s · ctrl+c to interrupt){RESET}\033[K"
+                f"{GREY}({elapsed:.0f}s · {f'{note} · ' if note else ''}ctrl+c to interrupt){RESET}\033[K"
             )
             sys.stdout.flush()
             tick += 1
@@ -594,6 +596,7 @@ class TerminalUI:
         self._stream: MarkdownStream | None = None
         self._status_provider = None
         self._mode_cycler = None
+        self._cost_provider = None
         self._need_gap = False  # print a blank line before the next block (response, tool call, input)
         self._tool_header: tuple[str, str] | None = None  # (label, summary) of the open tool line
         self._tool_header_clean = False  # nothing printed since the tool line
@@ -648,6 +651,10 @@ class TerminalUI:
         """
         self._status_provider = provider
 
+    def set_cost_provider(self, provider):
+        """`provider()` returns the running request's cost to show next to the spinner, or None."""
+        self._cost_provider = provider
+
     def set_mode_cycler(self, cycler):
         """`cycler()` advances the permission mode (bound to Shift+Tab)."""
         self._mode_cycler = cycler
@@ -684,6 +691,11 @@ class TerminalUI:
             level = "danger" if used > 0.9 else ("warn" if used > 0.7 else "value")
             right.append(("class:bottom-toolbar.hint", "  ·  context "))
             right.append((f"class:bottom-toolbar.{level}", f"{used:.0%}"))
+        if status.get("cost"):
+            used = status.get("budget_used") or 0
+            level = "danger" if used >= 1 else ("warn" if used >= 0.8 else "value")
+            right.append(("class:bottom-toolbar.hint", "  ·  "))
+            right.append((f"class:bottom-toolbar.{level}", status["cost"]))
 
         used_width = sum(len(t) for _, t in left + right) + 2
         gap = max(2, width - used_width)
@@ -760,7 +772,7 @@ class TerminalUI:
             message = random.choice(THINKING_WORDS)
         if not self._stream:
             self._gap()
-        self._spinner = Spinner(message)
+        self._spinner = Spinner(message, note=self._cost_provider)
         self._spinner.start()
 
     def _stop_spinner(self):
@@ -1013,6 +1025,8 @@ class TerminalUI:
         ti, to = stats.get("input_tokens"), stats.get("output_tokens")
         if ti is not None:
             bits.append(f"↑ {_fmt_tokens(ti)} ↓ {_fmt_tokens(to or 0)} tokens")
+        if stats.get("cost"):
+            bits.append(stats["cost"])
         secs = stats.get("seconds")
         if secs is not None:
             bits.append(f"{secs:.1f}s")
