@@ -27,9 +27,12 @@ import threading
 import time
 import uuid
 from collections import Counter
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, fields
+from pathlib import Path
 
+from auth.manager import write_private
 from config import LOCAL_DIR
+from memory.redact import redact
 
 STORE_FILE = LOCAL_DIR / "procedures.json"
 MAX_RECALL = 3
@@ -91,30 +94,54 @@ class Procedure:
         return f"- When {self.trigger.rstrip('.')}:\n{steps}"
 
 
+def _procedure(raw) -> Procedure | None:
+    """A saved entry, ignoring fields this version doesn't know; None if it's damaged."""
+    if not isinstance(raw, dict):
+        return None
+    known = {f.name for f in fields(Procedure)}
+    try:
+        p = Procedure(**{k: v for k, v in raw.items() if k in known})
+    except TypeError:
+        return None
+    return p if isinstance(p.trigger, str) and isinstance(p.steps, list) else None
+
+
 class ProceduralMemory:
     def __init__(self, path=None):
         self.path = str(path or STORE_FILE)
         self._lock = threading.Lock()
-        self._items: list[Procedure] | None = None
+        self._items: list[Procedure] = []
+        self._version = None  # the file's (mtime, size) when _items was read
 
     # ── storage ──────────────────────────────────────────────────────────────
 
     def _load(self) -> list[Procedure]:
-        if self._items is None:
-            try:
-                with open(self.path, encoding="utf-8") as f:
+        """The saved procedures, read again if another Deimos process changed the file."""
+        try:
+            version = self._stat()
+        except FileNotFoundError:
+            self._items, self._version = [], None
+            return self._items
+        if version != self._version:
+            # An unreadable file raises: treating it as empty would erase it on the next save
+            with open(self.path, encoding="utf-8") as f:
+                try:
                     raw = json.load(f)
-                self._items = [Procedure(**p) for p in raw.get("procedures", [])]
-            except (OSError, ValueError, TypeError):
-                self._items = []
+                except ValueError:
+                    raw = None
+            saved = raw.get("procedures") if isinstance(raw, dict) else None
+            self._items = [p for p in map(_procedure, saved if isinstance(saved, list) else []) if p]
+            self._version = version
         return self._items
 
+    def _stat(self) -> tuple:
+        info = os.stat(self.path)
+        return info.st_mtime_ns, info.st_size
+
     def _save(self):
-        os.makedirs(os.path.dirname(self.path), exist_ok=True)
-        tmp = self.path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump({"version": 1, "procedures": [asdict(p) for p in self._items or []]}, f, indent=1)
-        os.replace(tmp, self.path)
+        write_private(Path(self.path), json.dumps(
+            {"version": 1, "procedures": [asdict(p) for p in self._items]}, indent=1))
+        self._version = self._stat()
 
     def all(self, project: str | None = None) -> list[Procedure]:
         with self._lock:
@@ -125,9 +152,10 @@ class ProceduralMemory:
         return [p for p in items if p.project in ("global", project)]
 
     def add(self, trigger: str, steps: list[str], project: str, source: str = "") -> Procedure:
-        proc = Procedure(uuid.uuid4().hex[:8], trigger.strip(), [s.strip() for s in steps if s.strip()][:8],
+        proc = Procedure(uuid.uuid4().hex[:8], redact(trigger.strip()),
+                         [redact(s.strip()) for s in steps if s.strip()][:8],
                          project if project == "global" else os.path.normcase(os.path.abspath(project)),
-                         source=source[:300])
+                         source=redact(source)[:300])
         with self._lock:
             items = self._load()
             items.append(proc)
@@ -135,9 +163,11 @@ class ProceduralMemory:
             self._save()
         return proc
 
-    def replace_all(self, items: list[Procedure]):
+    def replace_all(self, items: list[Procedure], seen: set[str] | None = None):
+        """Replace the procedures. With `seen`, ones added since those ids were read are kept."""
         with self._lock:
-            self._items = list(items)
+            added = [p for p in self._load() if seen is not None and p.id not in seen]
+            self._items = list(items) + added
             self._save()
 
     def remove(self, proc_id: str) -> bool:
@@ -184,10 +214,12 @@ class ProceduralMemory:
             return None
         now = time.time()
         with self._lock:
-            for _, p in hits:
-                p.uses += 1
-                p.last_used = now
+            used = {p.id for _, p in hits}
             try:
+                for p in self._load():
+                    if p.id in used:
+                        p.uses += 1
+                        p.last_used = now
                 self._save()
             except OSError:
                 pass
