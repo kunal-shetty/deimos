@@ -120,6 +120,8 @@ class AnthropicClient:
         if self.model in FALLBACK_MODELS:
             betas.append(FALLBACK_BETA)
             kwargs["fallbacks"] = "default"  # retry declined requests on Anthropic's recommended model
+        elif any(b.get("type") == "fallback" for m in kwargs["messages"] for b in m["content"]):
+            betas.append(FALLBACK_BETA)  # replayed fallback blocks need the beta even without `fallbacks`
         if betas:
             kwargs["betas"] = betas
         return kwargs
@@ -139,9 +141,10 @@ class AnthropicClient:
                          cached=get("cache_read_input_tokens") or 0,
                          cache_write=get("cache_creation_input_tokens") or 0)
 
-        blocks = [b.to_dict() for b in message.content]
+        blocks = _after_fallback([b.to_dict() for b in message.content])
         text = "".join(b.get("text", "") for b in blocks if b.get("type") == "text")
         tool_uses = [b for b in blocks if b.get("type") == "tool_use"]
+        truncated = message.stop_reason in ("max_tokens", "model_context_window_exceeded") and bool(tool_uses)
 
         if message.stop_reason == "refusal":
             category = getattr(getattr(message, "stop_details", None), "category", None)
@@ -149,7 +152,7 @@ class AnthropicClient:
                 f"(Claude declined this request{f' [{category}]' if category else ''}. Try rephrasing it.)")
             blocks = [b for b in blocks if b.get("type") != "tool_use"]
             tool_uses = []
-        elif message.stop_reason == "max_tokens" and tool_uses:
+        elif truncated:
             # A tool input cut off at the limit can parse as a partial object; never run it
             notice = "(The response hit the token limit before finishing a tool call.)"
             blocks = [b for b in blocks if b.get("type") != "tool_use"] + [{"type": "text", "text": notice}]
@@ -168,7 +171,19 @@ class AnthropicClient:
             "text": text or None,
             "tool_calls": tool_calls,
             "raw_content": raw,
+            "truncated": truncated,
         }
+
+
+def _after_fallback(blocks: list[dict]) -> list[dict]:
+    """
+    After a refusal partway through a stream, another model takes over at a
+    "fallback" block. The first model's tool calls and thinking before it must
+    be neither run nor sent back; its text and the fallback block stay.
+    """
+    last = max((i for i, b in enumerate(blocks) if b.get("type") == "fallback"), default=0)
+    return [b for i, b in enumerate(blocks)
+            if i >= last or b.get("type") not in ("tool_use", "thinking", "redacted_thinking", "connector_text")]
 
 
 def to_anthropic_tool(tool: dict, eager: bool = False) -> dict:
