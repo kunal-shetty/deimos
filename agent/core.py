@@ -9,7 +9,7 @@ import requests
 from config import MAX_ITERATIONS, DASHBOARD_HOST, DASHBOARD_PORT
 from agent.best_of_n import BestOfNTool
 from agent.checkpoints import CheckpointStore
-from agent.context import Context
+from agent.context import MAX_TRUNCATIONS, TRUNCATED_NOTE, Context, bad_arguments
 from agent.hooks import HookRunner
 from agent.instructions import load_instructions
 from agent.permissions import Permissions
@@ -18,8 +18,10 @@ from agent.subagent import DelegateTool, FileClaims, run_subagents
 from agent.test_quality import analyze_file, gaming_message, is_test_file
 from agent.tracing import Tracer
 from memory.procedural import get_store as get_procedures
-from agent.untrusted import SYSTEM_RULE as UNTRUSTED_RULE, is_untrusted, source_of, wrap as wrap_untrusted
-from agent.verify import detect_commands, detect_lint_commands, failure_message, needs_verification
+from agent.untrusted import (SYSTEM_RULE as UNTRUSTED_RULE, failure_text, is_untrusted, source_of,
+                             wrap as wrap_untrusted, wrap_failure)
+from agent.verify import (check_passed, detect_commands, detect_lint_commands, failure_message, needs_verification,
+                          timed_out)
 from agent.planner import Planner, StepStatus, AnalysisResult
 from llm.client import LLMClient
 from llm.costs import METER, BudgetExceeded
@@ -46,6 +48,8 @@ SESSION_SUMMARY_HEADER = (
     "## Earlier in this session\n"
     "Older messages were trimmed to fit the context window. Summary of them:\n"
 )
+CURRENT_REQUEST_KEY = "current_request"
+CURRENT_REQUEST_CHARS = 8000
 
 
 class Agent:
@@ -75,6 +79,8 @@ class Agent:
         self._turn_snapshot: Snapshot | None = None
         self._rolled_back = False
         self._turn_label = ""
+        self._turn_request: dict | None = None  # this turn's user message in the history
+        self._check_timed_out = False
         self._quality_flagged = self._quality_warned = False
         self.on_iteration = None  # callback after each model step (background jobs)
         self._turn_failures: list[str] = []
@@ -298,9 +304,13 @@ class Agent:
         self._quality_flagged = self._quality_warned = False
         self._turn_label = user_input
         self._turn_failures: list[str] = []   # problems hit this turn (procedural memory)
-        self._gave_up = False
+        self._gave_up = self._check_timed_out = False
+        truncations = 0
+        self.ctx.close_open_calls()  # the previous turn may have been interrupted inside a step
+        self.ctx.set_transient(CURRENT_REQUEST_KEY, None)
         self.memory.detect_and_inject_project(user_input, self.ctx)
         self.ctx.add_user(self._turn_message(user_input))
+        self._turn_request = self.ctx.messages[-1]
         self.memory.save_message("user", user_input)
 
         # If we have an active plan, inject its current state into the context
@@ -344,7 +354,7 @@ class Agent:
 
             # --- Workflow Tracking ---
             if self.active_plan:
-                matches = re.findall(r"\[Step\s+([a-zA-Z0-9]+)\s+completed\]", text)
+                matches = re.findall(r"\[Step\s+([\w.-]+)\s+completed\]", text)
                 for step_id in matches:
                     for step in self.active_plan.steps:
                         if step.id == step_id:
@@ -359,6 +369,13 @@ class Agent:
                 else:
                     self.planner.save(self.active_plan)
                 self._inject_workflow_status()
+
+            truncations = truncations + 1 if response.get("truncated") else 0
+            if 0 < truncations <= MAX_TRUNCATIONS:
+                self.ui.info("The reply was cut off at the token limit; asking Deimos to continue in smaller steps.")
+                self.ctx.add_user(TRUNCATED_NOTE)
+                self._iteration_done()
+                continue
 
             if response["stop_reason"] == "end_turn" or not response["tool_calls"]:
                 follow_up = self._before_finishing(user_input)
@@ -381,7 +398,7 @@ class Agent:
                 self.ui.tool_call(call["name"], call["inputs"])
 
                 # --- Self-Healing Loop ---
-                result = self._execute_tool(call["name"], call["inputs"])
+                result = bad_arguments(call) or self._execute_tool(call["name"], call["inputs"])
                 retries = 0
                 while result.startswith("Error:") and retries < 3:
                     self.ui.info(f"Self-healing: Tool {call['name']} failed. Attempting fix {retries+1}/3...")
@@ -410,7 +427,7 @@ class Agent:
 
                 if result.startswith(("Error", "[exit")):
                     self._turn_failures.append(f"{call['name']} failed: " + "\n".join(result.splitlines()[-12:]))
-                self.ui.tool_result(result)
+                self.ui.tool_result(failure_text(result))
                 self.ctx.add_tool_result(call["id"], result)
                 self.memory.save_message("tool", {
                     "tool_call_id": call["id"], "name": call["name"], "content": result,
@@ -494,8 +511,9 @@ class Agent:
             notes += [r for r in self.hooks.run("post_edit", name, inputs, files=paths, result=result) if r.failed]
         for note in notes:
             result += f"\n\n[{note.hook.command} reported a problem] {note.describe()}"
-        if succeeded and (load_settings().get("untrusted") or {}).get("wrap", True):
-            result = wrap_untrusted(name, result, source_of(name, inputs), mark=is_untrusted(tool))
+        if (load_settings().get("untrusted") or {}).get("wrap", True):
+            wrap = wrap_untrusted if succeeded else wrap_failure
+            result = wrap(name, result, source_of(name, inputs), mark=is_untrusted(tool))
         return result
 
     def _maybe_learn(self, request: str, final_text: str):
@@ -608,7 +626,7 @@ class Agent:
             return None
         if self._verify_attempts >= max_attempts:
             if (settings.get("rollback_on_fail", True) and self._turn_snapshot is not None
-                    and not self._rolled_back):
+                    and not self._rolled_back and not self._check_timed_out):
                 try:
                     changed = self.snapshots.restore(self._turn_snapshot.id)
                 except (SnapshotError, OSError) as e:
@@ -616,6 +634,7 @@ class Agent:
                     self.ui.error(f"Could not roll back the workspace: {e}")
                 if changed is not None:
                     self._rolled_back = True
+                    self._quality_flagged = self._quality_warned = False
                     self._verify_attempts = 0
                     self._unverified.clear()
                     with self._edits_lock:
@@ -648,12 +667,13 @@ class Agent:
         for command in commands:
             self.ui.tool_call("run_command", {"command": command})
             result = self._execute_tool("run_command", {"command": command})
-            self.ui.tool_result(result)
+            self.ui.tool_result(failure_text(result))
             if result.startswith(("User declined", "Denied")):
                 self._unverified.clear()  # the user chose not to run checks
                 return None
-            if result.startswith(("[exit", "Error")):
+            if not check_passed(command, result):
                 self._verify_attempts += 1
+                self._check_timed_out = timed_out(result)  # says nothing about the work: never roll back for it
                 self._turn_failures.append(f"check `{command}` failed: " + "\n".join(result.splitlines()[-15:]))
                 return failure_message(command, result, self._verify_attempts, max_attempts)
         self._unverified.clear()
@@ -681,6 +701,10 @@ class Agent:
         removed_msgs = self.ctx.truncate()
         if not removed_msgs:
             return
+        if any(m is self._turn_request for m in removed_msgs):
+            # the task itself was trimmed; a summary may be missing or lose its details
+            self.ctx.set_transient(CURRENT_REQUEST_KEY, "## The user's current request\n"
+                                   + self._turn_label[:CURRENT_REQUEST_CHARS])
         self.ui.info(f"Context limit reached. Summarizing {len(removed_msgs)} old messages...")
         prior = self.ctx.get_transient(SESSION_SUMMARY_KEY)
         summary = self.memory.summarize_segment(
@@ -736,6 +760,9 @@ class Agent:
             raise
         except Exception:
             # Network/API hiccup — retry once before giving up to the caller.
+            if stream_started:  # close the partial reply; the retry starts a new one
+                self.ui.stream_end()
+                stream_started = False
             try:
                 response = self.llm.complete_stream(
                     system=self.ctx.system_prompt, messages=self.ctx.messages,
@@ -747,6 +774,8 @@ class Agent:
             except BudgetExceeded:
                 raise
             except Exception:
+                if stream_started:
+                    self.ui.stream_end()
                 return self.llm.complete(
                     system=self.ctx.system_prompt, messages=self.ctx.messages,
                     tools=self.tools.active_schemas(),
