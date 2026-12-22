@@ -85,7 +85,7 @@ def consolidate(store: ProceduralMemory | None = None, llm=None, now: float | No
                 p.trigger = str(data.get("trigger") or p.trigger)
                 report["condensed"] += 1
 
-    store.replace_all(merged)
+    store.replace_all(merged, seen={p.id for p in items})  # keep any learned in the meantime
     report["after"] = len(merged)
     try:
         STAMP_FILE.parent.mkdir(parents=True, exist_ok=True)
