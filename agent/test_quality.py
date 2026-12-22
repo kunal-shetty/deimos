@@ -21,6 +21,7 @@ from __future__ import annotations
 import ast
 import os
 import re
+from collections import Counter
 from dataclasses import dataclass
 
 PY_TEST_FILE = re.compile(r"(^|[\\/])(test_[^\\/]*|[^\\/]*_test)\.py$")
@@ -71,6 +72,9 @@ def _is_constant(node: ast.AST) -> bool:
 
 def _trivial_assert(node: ast.Assert) -> bool:
     test = node.test
+    if isinstance(test, ast.BoolOp) and isinstance(test.op, ast.Or):  # assert f(x) or True
+        if any(isinstance(v, ast.Constant) and v.value for v in test.values):
+            return True
     if _is_constant(test):
         return True
     if isinstance(test, ast.Compare) and len(test.comparators) == 1:
@@ -120,6 +124,44 @@ def _skipped(fn: ast.FunctionDef) -> str | None:
     return None
 
 
+def _group_skips(tree: ast.Module) -> list[tuple[str, str]]:
+    """(name, problem) for skips that cover a whole module or class."""
+    found = []
+
+    def marks(body, name):
+        for node in body:
+            if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "pytestmark"
+                                                    for t in node.targets):
+                add(name, ast.unparse(node.value))
+            elif name == "(module)" and isinstance(node, ast.Expr) and isinstance(node.value, ast.Call) \
+                    and ast.unparse(node.value.func) == "pytest.skip":
+                found.append((name, "is skipped"))
+
+    def add(name, text):
+        if re.search(r"\b(skip|skipif|xfail)\b", text):
+            found.append((name, "is skipped" if "xfail" not in text else "is marked xfail"))
+
+    marks(tree.body, "(module)")
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ClassDef):
+            for dec in node.decorator_list:
+                add(node.name, ast.unparse(dec))
+            marks(node.body, node.name)
+    return found
+
+
+def _new_only(findings: list[Finding], before: list[Finding], key) -> list[Finding]:
+    """Drop findings the file already had before the edit."""
+    seen = Counter(key(f) for f in before)
+    out = []
+    for f in findings:
+        if seen[key(f)] > 0:
+            seen[key(f)] -= 1
+        else:
+            out.append(f)
+    return out
+
+
 def _empty(fn: ast.FunctionDef) -> bool:
     body = [n for n in fn.body if not (isinstance(n, ast.Expr) and isinstance(n.value, ast.Constant))]
     return all(isinstance(n, ast.Pass) or (isinstance(n, ast.Expr) and isinstance(n.value, ast.Constant)
@@ -139,7 +181,7 @@ def analyze_python(path: str, new: str, old: str | None = None) -> list[Finding]
     tree = _parse(new)
     if tree is None:
         return []
-    findings = []
+    findings = [Finding(path, name, problem) for name, problem in _group_skips(tree)]
     now = _tests(tree)
     before = _tests(_parse(old)) if _parse(old) is not None else {}
     for name, fn in now.items():
@@ -164,6 +206,8 @@ def analyze_python(path: str, new: str, old: str | None = None) -> list[Finding]
     for name in before:
         if name not in now:
             findings.append(Finding(path, name, "was deleted"))
+    if before:
+        findings = _new_only(findings, analyze_python(path, old), lambda f: (f.test, f.problem))
     return findings
 
 
@@ -186,6 +230,7 @@ def analyze_js(path: str, new: str, old: str | None = None) -> list[Finding]:
             line = new.count("\n", 0, m.start()) + 1
             findings.append(Finding(path, f"line {line}", problem))
     if old is not None:
+        findings = _new_only(findings, analyze_js(path, old), lambda f: f.problem)  # line numbers shift
         removed = set(t for _, t in _JS_TEST.findall(old)) - set(t for _, t in _JS_TEST.findall(new))
         findings += [Finding(path, name, "was deleted") for name in sorted(removed)]
         if new.count("expect(") < old.count("expect("):
@@ -198,6 +243,10 @@ def analyze_file(path: str, old: str | None = None) -> list[Finding]:
     try:
         with open(path, encoding="utf-8") as f:
             new = f.read()
+    except FileNotFoundError:
+        if old is None:
+            return []
+        new = ""  # the whole test file was deleted
     except (OSError, UnicodeDecodeError):
         return []
     shown = os.path.relpath(path) if os.path.isabs(path) else path
