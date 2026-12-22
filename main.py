@@ -29,6 +29,7 @@ from config import (PROMPTS_DIR, PLAN_MODE_DEFAULT, DASHBOARD_HOST, DASHBOARD_PO
 from agent.core import Agent
 from agent.permissions import MODES, Permissions
 from settings import load_settings
+from llm.costs import METER, parse_usd
 from llm.providers import create_client, get_provider
 from tools.registry import ToolRegistry
 from ui.terminal import TerminalUI
@@ -56,6 +57,13 @@ def _version() -> str:
         return "dev"
 
 
+def _usd(value: str) -> float:
+    try:
+        return parse_usd(value)
+    except ValueError as e:
+        raise argparse.ArgumentTypeError(str(e)) from None
+
+
 def parse_args(argv: list[str] | None = None):
     argv = list(sys.argv[1:] if argv is None else argv)
     # `deimos` on its own (or with only assemble's flags) starts the agent
@@ -71,6 +79,8 @@ def parse_args(argv: list[str] | None = None):
     assemble.add_argument("--no-plan", action="store_true", help="Disable plan mode for this session")
     assemble.add_argument("--mode", choices=MODES, default=None,
                           help="Permission mode for this session (default: ask, or permission_mode in settings)")
+    assemble.add_argument("--budget", type=_usd, metavar="USD", default=None,
+                          help="Stop any request once it has cost this much, e.g. 0.50")
 
     dashboard = subparsers.add_parser("dashboard", help="Launch the local web dashboard")
     dashboard.add_argument("--port", type=int, default=DASHBOARD_PORT)
@@ -86,9 +96,11 @@ def parse_args(argv: list[str] | None = None):
     bg.add_argument("task", nargs="+")
     bg.add_argument("--pr", action="store_true", help="Push the branch and open a pull request when done")
     bg.add_argument("--mode", choices=MODES, default="auto", help="Permission mode for the job (default: auto)")
+    bg.add_argument("--budget", type=_usd, metavar="USD", default=None, help="Stop the job once it has cost this much")
     jobs = subparsers.add_parser("jobs", help="List, show or resume background jobs")
     jobs.add_argument("action", nargs="?", choices=("list", "show", "resume"), default="list")
     jobs.add_argument("id", nargs="?")
+    jobs.add_argument("--budget", type=_usd, metavar="USD", default=None, help="With resume: a new limit for the job")
     run = subparsers.add_parser("job-run", help="(internal) run a queued background job")
     run.add_argument("id")
     a2a = subparsers.add_parser("a2a", help="Serve this repository to other agents over the A2A protocol")
@@ -103,7 +115,7 @@ def run_job_command(args) -> int:
     from agent import jobs
     if args.command == "bg":
         try:
-            job = jobs.submit(" ".join(args.task), open_pr=args.pr, mode=args.mode)
+            job = jobs.submit(" ".join(args.task), open_pr=args.pr, mode=args.mode, budget=args.budget)
         except RuntimeError as e:
             print(f"Can't start a background job: {e}")
             return 1
@@ -113,7 +125,7 @@ def run_job_command(args) -> int:
         if args.action == "show" and args.id:
             print(jobs.cli_show(args.id))
         elif args.action == "resume":
-            print(jobs.cli_resume(args.id or "--all"))
+            print(jobs.cli_resume(args.id or "--all", budget=args.budget))
         else:
             print(jobs.cli_list())
         return 0
@@ -278,6 +290,8 @@ def status_items(state) -> dict:
         "model": state.llm.model,
         "context": agent.ctx.estimated_tokens / CONTEXT_SAFE_LIMIT,
         "plan_pending": agent._pending_plan is not None,
+        "cost": METER.progress("session") if METER.session.calls else None,
+        "budget_used": METER.used("session"),
     }
 
 
@@ -322,6 +336,8 @@ def main():
         else:
             print("Skipped. Run `deimos login` any time to sign in.\n")
 
+    if args.budget:
+        METER.set_limit("task", args.budget)
     ui = TerminalUI(verbose=getattr(args, "verbose", False))
     permissions = Permissions(ui, mode=args.mode or load_settings()["permission_mode"])
     plan_mode = PLAN_MODE_DEFAULT and not getattr(args, "no_plan", False)
@@ -358,6 +374,7 @@ def main():
     # Enable slash-command completion and the status bar before the first prompt
     ui.setup_input(registry.names_with_descriptions())
     ui.set_status_provider(lambda: status_items(state))
+    ui.set_cost_provider(lambda: METER.progress("task") if METER.task_totals.calls else None)
     ui.set_mode_cycler(lambda: state.agent.permissions.cycle_mode())
 
     try:
