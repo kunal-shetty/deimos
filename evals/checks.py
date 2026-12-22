@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from evals.recording import Trace
+from llm.costs import BudgetExceeded
 from tools.run_command import run_process
 
 
@@ -59,7 +60,7 @@ class CheckError(Exception):
 
 
 class LiveAccessError(Exception):
-    """The provider refuses this key, model or quota, so every other task would fail the same way."""
+    """The key, model, quota or budget is refused, so every other task would fail the same way."""
 
 
 _ACCESS_PROBLEMS = {
@@ -70,7 +71,9 @@ _ACCESS_PROBLEMS = {
 
 
 def access_error(e: Exception, client) -> str | None:
-    """A plain explanation if `e` is a provider error that retrying other tasks can't fix."""
+    """A plain explanation if `e` is a problem that trying other tasks can't fix."""
+    if isinstance(e, BudgetExceeded):
+        return str(e)
     status = getattr(getattr(e, "response", None), "status_code", None) or getattr(e, "status_code", None)
     if status not in _ACCESS_PROBLEMS:
         return None
