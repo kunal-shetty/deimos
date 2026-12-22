@@ -40,7 +40,7 @@ import subprocess
 from dataclasses import dataclass
 
 from config import LOCAL_DIR
-from settings import load_layers
+from settings import load_layers, main_checkout
 
 EVENTS = ("pre_tool", "post_tool", "post_edit", "on_stop")
 DEFAULT_TIMEOUT = 60
@@ -104,6 +104,7 @@ class HookRunner:
         self.ui = ui
         self.cwd = os.path.abspath(cwd or os.getcwd())
         self.trust_file = trust_file
+        self.trust_key = main_checkout(self.cwd)  # approval also covers the project's worktrees
         user, project, self.project_file = load_layers(self.cwd)
         self._user = user
         self._project = project
@@ -120,7 +121,7 @@ class HookRunner:
         commands = project_commands(self._project)
         digest = hashlib.sha256(json.dumps(commands).encode("utf-8")).hexdigest()
         trusted = self._load_trust()
-        if trusted.get(self.cwd) == digest:
+        if trusted.get(self.trust_key) == digest:
             self.project_trusted = True
         elif self.ui is None:
             self.project_trusted = False
@@ -132,7 +133,7 @@ class HookRunner:
             )
             self.project_trusted = answer in ("y", "a")
             if self.project_trusted:
-                trusted[self.cwd] = digest
+                trusted[self.trust_key] = digest
                 self._save_trust(trusted)
         self._build()
         return self.project_trusted
