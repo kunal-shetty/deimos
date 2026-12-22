@@ -28,12 +28,19 @@ def instruction_files(cwd: str | None = None) -> list[Path]:
     return found
 
 
+def _decode(data: bytes) -> str:
+    """UTF-8 (BOM or not), or UTF-16 as written by `>` in Windows PowerShell."""
+    if data.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return data.decode("utf-16", errors="replace")
+    return data.decode("utf-8-sig", errors="replace").replace("\r\n", "\n")
+
+
 def load_instructions(cwd: str | None = None) -> str | None:
     """Return a system-prompt block with all DEIMOS.md contents, or None."""
     sections = []
     for path in instruction_files(cwd):
         try:
-            text = path.read_text(encoding="utf-8").strip()
+            text = _decode(path.read_bytes()).strip()
         except OSError:
             continue
         if not text:
