@@ -3,8 +3,8 @@ Eval tasks.
 
 A Task describes a tiny sandboxed project, what to ask the agent, and the
 checks that decide whether it did the job. Tasks with a `script` can run in
-scripted mode (deterministic, offline). All tasks can run live against the
-real model; tasks without a script are live-only.
+scripted mode (deterministic, offline). Tasks without a script are live-only
+and make up the default live run.
 """
 
 from __future__ import annotations
