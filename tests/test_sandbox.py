@@ -118,7 +118,8 @@ def test_docker_without_egress_has_no_network(tmp_path):
 def test_docker_with_egress_uses_an_internal_network_and_proxy(tmp_path):
     b = DockerBackend(SandboxPolicy(workspace=str(tmp_path), egress=("pypi.org",)), session_id="t2")
     create, proxy, connect = b.proxy_commands()
-    assert create == ["network", "create", "--internal", "deimos-net-t2"]
+    assert create[:3] == ["network", "create", "--internal"] and create[-1] == "deimos-net-t2"
+    assert "com.docker.network.bridge.gateway_mode_ipv4=isolated" in create  # no route to the host either
     assert "pypi.org" in proxy and connect[-1] == "deimos-egress-t2"
     cmd = b.container_command()[0]
     assert cmd[cmd.index("--network") + 1] == "deimos-net-t2"
@@ -235,7 +236,8 @@ def test_snapshot_restore_undoes_command_side_effects(tmp_path):
     assert (tmp_path / "gone.py").read_text(encoding="utf-8") == "delete me"
     assert not (tmp_path / "sub" / "new.py").exists()
     assert (tmp_path / "ignored" / "cache.bin").exists()
-    assert snaps.resolve("1") == first.id
+    assert snaps.list()[0].label == "before rollback"  # so the rollback can be undone
+    assert snaps.resolve("2") == first.id
 
 
 def test_snapshots_dont_touch_the_projects_own_git(tmp_path):
