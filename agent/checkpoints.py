@@ -77,7 +77,7 @@ class CheckpointStore:
         cp = self._current
         for path in paths:
             key = os.path.abspath(path)
-            if key in cp.files:
+            if _find(cp, key) is not None:
                 continue
             entry = {"existed": os.path.isfile(key), "backup": None}
             if entry["existed"]:
@@ -92,7 +92,7 @@ class CheckpointStore:
     def original(self, path: str) -> str | None:
         """Text of `path` before the current turn first changed it (None if it didn't exist or isn't tracked)."""
         cp = self._current
-        entry = cp.files.get(os.path.abspath(path)) if cp else None
+        entry = _find(cp, os.path.abspath(path)) if cp else None
         if not entry or not entry.get("existed") or not entry.get("backup"):
             return None
         try:
@@ -112,7 +112,8 @@ class CheckpointStore:
             cp = self._read_manifest(name)
             if cp and cp.files:
                 found.append(cp)
-        return found
+        # Ids use local time, which runs backwards when the clocks change
+        return sorted(found, key=lambda cp: cp.created_at, reverse=True)
 
     def undo(self) -> UndoResult | None:
         """Restore the newest checkpoint and remove it. Returns None if there is nothing to undo."""
@@ -158,5 +159,16 @@ class CheckpointStore:
 
     def _prune(self):
         names = sorted(os.listdir(self.root)) if os.path.isdir(self.root) else []
+        if len(names) <= KEEP_CHECKPOINTS:
+            return
+        names.sort(key=lambda n: getattr(self._read_manifest(n), "created_at", 0))
         for old in names[:-KEEP_CHECKPOINTS]:
             shutil.rmtree(os.path.join(self.root, old), ignore_errors=True)
+
+
+def _find(cp: Checkpoint, path: str) -> dict | None:
+    """The entry for a file, also when it was recorded under another spelling (case, symlink)."""
+    if path in cp.files:
+        return cp.files[path]
+    same = os.path.normcase(os.path.realpath(path))
+    return next((e for p, e in cp.files.items() if os.path.normcase(os.path.realpath(p)) == same), None)
