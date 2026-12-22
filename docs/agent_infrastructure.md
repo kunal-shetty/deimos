@@ -210,6 +210,14 @@ Results from files, search, web, MCP, the browser and other agents are wrapped i
 and never instructions. Any tool output that looks like an injection gets an explicit warning
 line. Code enforces the real limits: guardrails, permission modes and the sandbox policy.
 
+### Cost budgets (`llm/costs.py`)
+Every client records each call on one shared meter and asks it before sending the next request, so
+the main model, the fast model and sub-agents share the same limits. `"budget": {"task": 0.5,
+"session": 5}` sets them in dollars; a project file can only lower them, and prices are read only
+from the user's settings. Limits are fixed when a request starts, so the agent can't change them
+by editing settings. The cost of each request is on its trace as `deimos.cost_usd`. See the
+[User Guide](user_guide.md#cost-and-budgets) for the commands.
+
 ### Prompt caching and model routing (`llm/router.py`)
 Anthropic requests mark the stable prefix with `cache_control`. OpenAI-compatible providers cache
 long shared prefixes automatically. Cached tokens show up in traces. With
