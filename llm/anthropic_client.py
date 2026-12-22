@@ -20,6 +20,7 @@ import anthropic
 
 from config import LLM_MODEL
 from llm.client import parse_json_text
+from llm.costs import METER
 
 MAIN_EFFORT = "medium"      # Opus 5.5's own default; the agent loop's setting
 SIDE_EFFORT = "low"         # titles, summaries, decisions, JSON side jobs
@@ -97,6 +98,7 @@ class AnthropicClient:
     # ── Request / response ───────────────────────────────────────────────────
 
     def _request(self, system, messages, tools, max_tokens, effort, stream) -> dict:
+        METER.check(self.provider.name, self.model)
         kwargs = {
             "model": self.model,
             "max_tokens": max_tokens,
@@ -128,6 +130,14 @@ class AnthropicClient:
                                     + (getattr(usage, "cache_creation_input_tokens", 0) or 0))
         self.total_output_tokens += usage.output_tokens or 0
         self.total_cached_tokens += getattr(usage, "cache_read_input_tokens", 0) or 0
+        # After a fallback, `usage` covers only the model that answered; `iterations` lists every
+        # attempt. A declined attempt isn't always billed, so this can be slightly too high.
+        for attempt in getattr(usage, "iterations", None) or [usage]:
+            get = attempt.get if isinstance(attempt, dict) else lambda k, a=attempt: getattr(a, k, None)
+            METER.record(self.provider.name, get("model") or getattr(message, "model", None) or self.model,
+                         input=get("input_tokens") or 0, output=get("output_tokens") or 0,
+                         cached=get("cache_read_input_tokens") or 0,
+                         cache_write=get("cache_creation_input_tokens") or 0)
 
         blocks = [b.to_dict() for b in message.content]
         text = "".join(b.get("text", "") for b in blocks if b.get("type") == "text")
