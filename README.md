@@ -99,6 +99,7 @@ python -m evals serve          # dashboard on http://127.0.0.1:8421
 - **Real-time Dashboard**: A FastAPI-powered web UI to monitor the agent's internal thoughts and memory.
 - **Sandboxed execution**: `sandbox_run` in Docker (optionally gVisor/Kata microVM runtimes) or E2B microVMs, deny-by-default egress allowlist, secrets passed in by name only.
 - **Deterministic guardrails**: fixed rules decide before any mode or model does; the agent can't loosen its own config.
+- **Cost budgets**: see what each request costs as it runs, and stop at a dollar limit with `/budget 0.50` or `--budget`.
 - **Rollback**: shadow-git workspace snapshots before every command; failing checks roll back and retry.
 - **Parallel and background work**: sub-agents in git worktrees, best-of-N attempts, `deimos bg` jobs that resume after a crash and can open a PR.
 - **Spec-driven mode**: `/spec` writes an editable spec; approval builds from it.
@@ -117,6 +118,9 @@ deimos
 # Start with verbose tool output, or in a permission mode
 deimos --verbose
 deimos --mode auto-edit
+
+# Stop any request once it has cost 50 cents
+deimos --budget 0.50
 
 # Add or change API keys
 deimos setup
