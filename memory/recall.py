@@ -56,6 +56,7 @@ class MemoryRecall:
 def format_recall(rows: list[dict], skip_bodies: set[str] = frozenset(), now: datetime | None = None) -> str | None:
     """A system-prompt block listing recalled memories, or None if there are none."""
     now = now or datetime.now(timezone.utc)
+    skip_bodies = {" ".join(b.split()) for b in skip_bodies}
     lines = []
     for r in rows:
         body = " ".join(str(r["body"]).split())
