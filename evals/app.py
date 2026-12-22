@@ -22,7 +22,7 @@ from fastapi import FastAPI, HTTPException
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel
 
-from evals.runner import live_available, run_suite
+from evals.runner import default_tasks, live_available, live_key_name, run_suite
 from evals.store import RunStore
 from evals.tasks import SUITE
 
@@ -97,8 +97,8 @@ def create_app(store: RunStore | None = None, runner=run_suite) -> FastAPI:
         if unknown:
             raise HTTPException(400, f"unknown task ids: {', '.join(unknown)}")
         if request.mode == "live" and not live_available():
-            raise HTTPException(400, "live mode needs GROQ_API_KEY to be set")
-        task_ids = request.task_ids or [t.id for t in SUITE if request.mode == "live" or t.scripted]
+            raise HTTPException(400, f"live mode needs {live_key_name()} to be set")
+        task_ids = request.task_ids or [t.id for t in default_tasks(request.mode) if request.mode == "live" or t.scripted]
         active = store.active()
         if active:
             raise HTTPException(409, f"run {active['id']} is still in progress")
@@ -189,7 +189,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 <header>
   <h1>Deimos <span>Evals</span></h1>
   <button id="run-scripted" class="primary">Run scripted suite</button>
-  <button id="run-live" title="Needs GROQ_API_KEY">Run live suite</button>
+  <button id="run-live" title="Needs an API key">Run live suite</button>
 </header>
 <main>
   <aside><div id="runs"></div></aside>
@@ -309,7 +309,7 @@ async function start(mode) {
 
 $("run-scripted").onclick = () => start("scripted");
 $("run-live").onclick = () => start("live");
-api("/api/health").then((h) => { $("run-live").disabled = !h.live_available; $("run-live").title = h.live_available ? "" : "Set GROQ_API_KEY to enable"; });
+api("/api/health").then((h) => { $("run-live").disabled = !h.live_available; $("run-live").title = h.live_available ? "" : "Set your provider's API key to enable"; });
 loadRuns().then(() => { if (runsCache[0]) select(runsCache[0].id); });
 </script>
 </body>
