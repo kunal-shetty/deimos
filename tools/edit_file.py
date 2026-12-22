@@ -1,4 +1,4 @@
-from .base import BaseTool, FileChange
+from .base import BaseTool, FileChange, main_newline, read_raw, to_lf, write_raw
 
 
 class EditFileTool(BaseTool):
@@ -39,7 +39,7 @@ class EditFileTool(BaseTool):
         if isinstance(result, str):
             return result
         content, new_content = result
-        return FileChange(path, content, new_content)
+        return FileChange(path, to_lf(content), to_lf(new_content))
 
     def run(self, path: str, old_text: str, new_text: str = "") -> str:
         result = self._apply(path, old_text, new_text)
@@ -48,8 +48,7 @@ class EditFileTool(BaseTool):
         _, new_content = result
 
         try:
-            with open(path, "w", encoding="utf-8") as f:
-                f.write(new_content)
+            write_raw(path, new_content)
         except PermissionError:
             return f"Error: Permission denied: {path}"
         except Exception as e:
@@ -60,10 +59,12 @@ class EditFileTool(BaseTool):
         return f"Edited: {path} ({old_lines} line(s) -> {new_lines} line(s))"
 
     def _apply(self, path: str, old_text: str, new_text: str) -> tuple[str, str] | str:
-        """Return (current content, edited content), or an error string."""
+        """
+        Return (current content, edited content), or an error string. Matching
+        ignores the kind of line ending; text outside the edit is left as it is.
+        """
         try:
-            with open(path, "r", encoding="utf-8") as f:
-                content = f.read()
+            raw = read_raw(path)
         except FileNotFoundError:
             return f"Error: File not found: {path}"
         except PermissionError:
@@ -71,7 +72,11 @@ class EditFileTool(BaseTool):
         except Exception as e:
             return f"Error reading file: {e}"
 
+        content, old_text = to_lf(raw), to_lf(old_text)
+        start = content.find(old_text)
         count = content.count(old_text)
+        if count == 1 and content.find(old_text, start + 1) != -1:
+            count = 2  # overlapping matches are just as ambiguous
 
         if count == 0:
             return (
@@ -86,4 +91,16 @@ class EditFileTool(BaseTool):
                 "Include more surrounding context to make the match unique."
             )
 
-        return content, content.replace(old_text, new_text, 1)
+        begin, end = _raw_offset(raw, start), _raw_offset(raw, start + len(old_text))
+        new_text = new_text.replace("\r\n", "\n").replace("\n", main_newline(raw))
+        return raw, raw[:begin] + new_text + raw[end:]
+
+
+def _raw_offset(raw: str, offset: int) -> int:
+    """Where an offset into to_lf(raw) falls in raw: every CRLF before it adds one."""
+    pos = raw.find("\r\n")
+    while pos != -1 and pos < offset:
+        offset += 1
+        pos = raw.find("\r\n", pos + 2)
+    return offset
+
