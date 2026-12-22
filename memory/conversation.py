@@ -6,7 +6,10 @@ and resuming a previous conversation's message history.
 
 import json
 from datetime import datetime, timezone
+from memory.redact import redact, redact_content
 from memory.supabase_client import get_client
+
+PAGE = 1000  # the most rows Supabase returns for one request
 
 
 class ConversationStore:
@@ -30,11 +33,13 @@ class ConversationStore:
 
     def resume_conversation(self, conversation_id: str):
         """Attach to an existing conversation (for continuing past chats)."""
-        self.conversation_id = conversation_id
         # Clear ended_at so it shows as active again
-        self.client.table("conversations").update({
+        result = self.client.table("conversations").update({
             "ended_at": None
         }).eq("id", conversation_id).execute()
+        if not result.data:
+            raise ValueError(f"No conversation found with id {conversation_id}.")
+        self.conversation_id = conversation_id
 
     def end_conversation(self):
         """Mark the conversation as ended."""
@@ -49,7 +54,7 @@ class ConversationStore:
         if not self.conversation_id:
             return
         self.client.table("conversations").update({
-            "title": title
+            "title": redact(title)
         }).eq("id", self.conversation_id).execute()
 
     # ── Messages ─────────────────────────────────────────────────────────────
@@ -57,7 +62,7 @@ class ConversationStore:
     def save_message(self, role: str, content, importance: int = 0, summary: str | None = None) -> str | None:
         """
         Save a single message turn and return its id.
-        `content` can be a string, dict, or list — stored as jsonb.
+        `content` can be a string, dict, or list — stored as jsonb, without secrets.
         """
         if not self.conversation_id:
             self.start_conversation()
@@ -68,7 +73,7 @@ class ConversationStore:
         result = self.client.table("messages").insert({
             "conversation_id": self.conversation_id,
             "role": role,
-            "content": content,
+            "content": redact_content(content),
             "importance": importance,
             "summary": summary,
         }).execute()
@@ -92,14 +97,19 @@ class ConversationStore:
         cid = conversation_id or self.conversation_id
         if not cid:
             return []
-        result = (
-            self.client.table("messages")
-            .select("*")
-            .eq("conversation_id", cid)
-            .order("created_at")
-            .execute()
-        )
-        return result.data
+        rows: list[dict] = []
+        while True:
+            page = (
+                self.client.table("messages")
+                .select("*")
+                .eq("conversation_id", cid)
+                .order("created_at")
+                .range(len(rows), len(rows) + PAGE - 1)
+                .execute()
+            ).data
+            rows += page
+            if len(page) < PAGE:
+                return rows
 
     # ── Listing past conversations ──────────────────────────────────────────
 
