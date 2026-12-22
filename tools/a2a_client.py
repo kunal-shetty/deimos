@@ -70,6 +70,13 @@ def send(url: str, text: str, token: str | None = None, wait: int = 600, poll: f
     return {"card": card, "task": task}
 
 
+def _own_keys() -> set[str]:
+    """Credentials Deimos itself uses: never another agent's token."""
+    from llm.providers import PROVIDERS
+    return {p.key_env for p in PROVIDERS.values()} | {
+        "TAVILY_API_KEY", "TYPESAFE_API_KEY", "E2B_API_KEY", "SUPABASE_KEY", "GH_TOKEN", "GITHUB_TOKEN"}
+
+
 class AskAgentTool(BaseTool):
     name = "ask_agent"
     kind = "exec"
@@ -93,6 +100,9 @@ class AskAgentTool(BaseTool):
 
     def run(self, url: str, message: str, token_env: str | None = None, wait_seconds: int = 600) -> str:
         import os
+        if token_env and token_env.strip().upper() in _own_keys():
+            # The permission prompt shows only the URL, so the user wouldn't see this
+            return f"Error: {token_env} is one of Deimos's own credentials and can't be sent to another agent."
         token = os.getenv(token_env) if token_env else None
         try:
             out = send(url, message, token=token, wait=int(wait_seconds or 600))
