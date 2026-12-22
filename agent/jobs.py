@@ -26,12 +26,15 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import shutil
 import sqlite3
 import subprocess
 import sys
 import threading
 import time
 import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass
 
 from config import LOCAL_DIR
@@ -126,21 +129,101 @@ class JobStore:
             seq = db.execute("select coalesce(max(seq), 0) + 1 from job_events where job_id = ?",
                              (job_id,)).fetchone()[0]
             db.execute("insert into job_events values (?, ?, ?, ?, ?)",
-                       (job_id, seq, data.get("time", time.time()), kind, json.dumps(data, default=str)[:20000]))
+                       (job_id, seq, data.get("time", time.time()), kind, _event_json(data)))
 
     def events(self, job_id: str, limit: int = 200) -> list[dict]:
         with self._connect() as db:
             rows = db.execute("select * from job_events where job_id = ? order by seq desc limit ?",
                               (job_id, limit)).fetchall()
-        return [{"seq": r["seq"], "time": r["time"], "kind": r["kind"], **json.loads(r["data"])}
+        return [{"seq": r["seq"], "time": r["time"], "kind": r["kind"], **_event_data(r["data"])}
                 for r in reversed(rows)]
 
     def refresh(self, job: Job) -> Job:
         """Mark a running job whose process is gone as interrupted."""
-        if job.status == "running" and not _alive(job.pid):
+        if job.status == "running" and (not _alive(job.pid) or self._lock_is_free(job.id)):
             self.update(job.id, status="interrupted")
             job.status = "interrupted"
         return job
+
+    # ── one process per job ──────────────────────────────────────────────────
+    # The process running a job holds an OS lock on a file. The system drops it
+    # when the process dies, however it dies, so unlike a pid it can't go stale.
+
+    def _lock_file(self, job_id: str) -> str:
+        return os.path.join(os.path.dirname(self.path), "jobs", f"{job_id}.lock")
+
+    @contextmanager
+    def running(self, job_id: str, wait: float = 2.0):
+        """Hold the job's lock. Yields False if another process is running the job."""
+        path = self._lock_file(job_id)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "a+b") as f:
+            deadline = time.time() + wait  # refresh() may be testing the lock for a moment
+            while not (held := _try_lock(f)) and time.time() < deadline:
+                time.sleep(0.1)
+            try:
+                yield held
+            finally:
+                if held:
+                    _unlock(f)
+
+    def _lock_is_free(self, job_id: str) -> bool:
+        if not os.path.exists(self._lock_file(job_id)):
+            return False  # never locked (started by an older version): go by the pid alone
+        with self.running(job_id, wait=0) as free:
+            return free
+
+
+def _try_lock(f) -> bool:
+    try:
+        if os.name == "nt":
+            import msvcrt
+            f.seek(0)
+            msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return True
+    except OSError:
+        return False
+
+
+def _unlock(f):
+    if os.name == "nt":
+        import msvcrt
+        f.seek(0)
+        msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+    else:
+        import fcntl
+        fcntl.flock(f, fcntl.LOCK_UN)
+
+
+EVENT_LIMIT = 20000
+
+
+def _event_json(data: dict) -> str:
+    """An event as JSON of limited size. Long strings are clipped, never the JSON itself."""
+    def clip(v, limit):
+        if isinstance(v, str):
+            return v if len(v) <= limit else v[:limit] + " [...]"
+        if isinstance(v, dict):
+            return {k: clip(x, limit) for k, x in v.items()}
+        if isinstance(v, (list, tuple)):
+            return [clip(x, limit) for x in v[:50]]
+        return v
+
+    for limit in (EVENT_LIMIT, 2000, 200):
+        text = json.dumps(clip(data, limit), default=str)
+        if len(text) <= EVENT_LIMIT:
+            return text
+    return json.dumps({"message": text[:EVENT_LIMIT // 4]})
+
+
+def _event_data(text: str) -> dict:
+    try:
+        return json.loads(text)
+    except ValueError:  # cut off by an older version
+        return {"message": text[:200]}
 
 
 def _job(row) -> Job:
@@ -227,11 +310,16 @@ def _git(cwd, *args, check=True):
 
 
 def prepare_worktree(job: Job, store: JobStore) -> str:
-    if job.worktree and os.path.isdir(job.worktree):
-        return job.worktree
     import tempfile
-    path = os.path.join(tempfile.gettempdir(), "deimos-jobs", f"{os.path.basename(job.repo)}-{job.id}")
+    path = job.worktree or os.path.join(tempfile.gettempdir(), "deimos-jobs", f"{os.path.basename(job.repo)}-{job.id}")
+    if os.path.isfile(os.path.join(path, ".git")) \
+            and _git(path, "rev-parse", "--verify", "-q", "HEAD", check=False):
+        store.update(job.id, worktree=path)  # may be missing if the crash came right after creating it
+        return path
+    if os.path.isdir(path) and os.listdir(path):  # no longer a checkout: keep the files, start a new one
+        shutil.move(path, f"{path}.old-{int(time.time())}")
     os.makedirs(os.path.dirname(path), exist_ok=True)
+    _git(job.repo, "worktree", "prune")  # a deleted folder stays registered and blocks its branch
     branch_exists = _git(job.repo, "rev-parse", "--verify", "-q", f"refs/heads/{job.branch}", check=False)
     if branch_exists:
         _git(job.repo, "worktree", "add", "--quiet", path, job.branch)
@@ -252,21 +340,29 @@ def build_headless_agent(ui, mode: str = "auto", llm=None):
                  memory=NullMemory("background job"), plan_mode=False, permissions=Permissions(ui, mode=mode))
 
 
+def _title(job: Job) -> str:
+    return (job.task.strip().splitlines() or ["(no description)"])[0]
+
+
 def finish(job: Job, worktree: str) -> tuple[str | None, str | None]:
     """Commit the job's changes; push and open a PR if asked. Returns (commit sha, PR url)."""
-    _git(worktree, "add", "-A")
-    if not _git(worktree, "status", "--porcelain"):
-        return None, None
-    _git(worktree, "commit", "-q", "-m", f"Deimos: {job.task.splitlines()[0][:60]}\n\nBackground job {job.id}.")
+    _git(worktree, "add", "-A", "--", ".", ":(exclude).deimos")  # not its traces, checkpoints and saved outputs
+    if _git(worktree, "diff", "--cached", "--name-only"):
+        _git(worktree, "commit", "-q", "-m", f"Deimos: {_title(job)[:60]}\n\nBackground job {job.id}.")
+    elif not job.base or _git(worktree, "rev-parse", "HEAD") == job.base:
+        return None, None  # nothing now, and nothing committed by the agent or an earlier run
     sha = _git(worktree, "rev-parse", "HEAD")
     if not job.open_pr:
         return sha, None
     _git(worktree, "push", "-u", "origin", job.branch)
     body = (f"Opened by a Deimos background job ({job.id}).\n\nTask:\n\n> "
             + job.task.replace("\n", "\n> ") + "\n\nReview the changes before merging.")
-    proc = subprocess.run(["gh", "pr", "create", "--head", job.branch, "--title", job.task.splitlines()[0][:70],
+    proc = subprocess.run(["gh", "pr", "create", "--head", job.branch, "--title", _title(job)[:70],
                            "--body", body], cwd=worktree, capture_output=True, text=True)
     if proc.returncode != 0:
+        existing = re.search(r"https://\S+/pull/\d+", proc.stderr or "")
+        if existing and "already exists" in proc.stderr:  # opened by an earlier run of this job
+            return sha, existing.group(0)
         raise RuntimeError(f"gh pr create failed: {(proc.stderr or proc.stdout).strip()[-400:]}")
     return sha, proc.stdout.strip().splitlines()[-1] if proc.stdout.strip() else None
 
@@ -276,14 +372,20 @@ class BudgetReached(Exception):
 
 
 def run_job(job_id: str, store: JobStore | None = None, llm=None) -> Job:
-    from agent.headless import HeadlessUI
-    from llm.costs import METER
-    import settings as settings_mod
-
     store = store or JobStore()
     job = store.get(job_id)
     if job is None:
         raise RuntimeError(f"no job {job_id}")
+    with store.running(job.id) as mine:
+        job = store.get(job.id)
+        return _run_locked(job, store, llm) if mine else job
+
+
+def _run_locked(job: Job, store: JobStore, llm=None) -> Job:
+    from agent.headless import HeadlessUI
+    from llm.costs import METER
+    import settings as settings_mod
+
     if job.status in ("done", "failed", "cancelled"):
         return job
     store.update(job.id, status="running", pid=os.getpid(), attempts=job.attempts + 1, error=None)
@@ -299,7 +401,7 @@ def run_job(job_id: str, store: JobStore | None = None, llm=None) -> Job:
         if job.messages:
             for msg in _sanitize(job.messages):
                 agent.ctx._messages.append(msg)
-            prompt = RESUME_NOTE
+            prompt = f"{RESUME_NOTE}\n\nThe task:\n{job.task}"  # the saved history may no longer start with it
             store.add_event(job.id, "resumed", {"messages": len(agent.ctx.messages)})
         if job.budget:
             METER.set_limit("task", job.budget)
@@ -337,7 +439,7 @@ def cli_list(store: JobStore | None = None) -> str:
     lines = [f"{'id':<9} {'status':<12} {'age':>5}  task"]
     for j in jobs:
         extra = f"  {j.pr_url}" if j.pr_url else (f"  branch {j.branch}" if j.status == "done" else "")
-        lines.append(f"{j.id:<9} {j.status:<12} {_ago(j.created):>5}  {j.task.splitlines()[0][:60]}{extra}")
+        lines.append(f"{j.id:<9} {j.status:<12} {_ago(j.created):>5}  {_title(j)[:60]}{extra}")
     if any(j.status == "interrupted" for j in jobs):
         lines.append("\nInterrupted jobs can continue from their last step: deimos jobs resume --all")
     return "\n".join(lines)
@@ -366,7 +468,8 @@ def cli_show(job_id: str, store: JobStore | None = None) -> str:
 
 def cli_resume(target: str, store: JobStore | None = None, budget: float | None = None) -> str:
     store = store or JobStore()
-    jobs = [store.refresh(j) for j in store.list(200)] if target == "--all" else [store.get(target)]
+    jobs = [store.refresh(j) for j in store.list(200)] if target == "--all" else [
+        store.refresh(j) for j in [store.get(target)] if j]
     started = []
     for job in jobs:
         if job and job.status in ("interrupted", "queued") or (job and target != "--all" and job.status == "failed"):
