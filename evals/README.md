@@ -21,7 +21,7 @@ python -m evals run                         # scripted suite, exits 1 on any fai
 python -m evals run --task verify_gate_catches_bad_fix -v
 python -m evals run --mode live --task swe_retry_backoff          # one live task, to check the setup
 python -m evals run --mode live --repeat 3 --json out.json        # pass rate per task over 3 runs
-python -m evals run --mode live --price-in 0.33 --price-out 0.71  # also report the cost (USD per million tokens)
+python -m evals run --mode live --budget 0.50                     # stop once the whole run has cost $0.50
 python -m evals compare before.json after.json
 python -m evals serve                       # dashboard + API on http://127.0.0.1:8421
 ```
@@ -31,7 +31,8 @@ scripted tasks check reactions to particular model mistakes, so run those live
 only by naming them with `--task`. Reported tokens include the judge and the
 command safety checks. `--json` is rewritten after every task, so an
 interrupted run keeps its results. If the provider refuses the key, the model
-or the quota, the run stops at once with exit code 2.
+or the quota, or the `--budget` is used up, the run stops with exit code 2.
+Costs use the prices in `llm/costs.py`, plus your own `budget.prices` settings.
 
 In live mode the model's commands run on this machine, in a temp directory but
 not in a sandbox, with only the permission checks in between.
