@@ -333,8 +333,8 @@ class ListSymbolsTool(BaseTool):
         if os.path.isabs(path):
             try:
                 rel = os.path.relpath(path, root)
-            except ValueError:
-                rel = path
+            except ValueError:  # another drive on Windows
+                rel = ".."
             if rel.startswith(".."):  # e.g. a worktree: index that tree instead
                 index, rel = get_index(path if os.path.isdir(path) else os.path.dirname(path)), (
                     "." if os.path.isdir(path) else os.path.basename(path))
