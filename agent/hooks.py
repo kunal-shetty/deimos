@@ -21,7 +21,9 @@ An entry is a command string or {"command", "tools" (optional filter), "timeout"
              output back and the agent keeps working (a few times at most).
 
 Each hook gets DEIMOS_EVENT, DEIMOS_TOOL, DEIMOS_TOOL_INPUT (JSON) and
-DEIMOS_FILES in its environment, and the same as JSON on stdin.
+DEIMOS_FILES in its environment, and the same as JSON on stdin. Input too large
+for an environment variable is only on stdin; DEIMOS_TOOL_INPUT is then
+{"truncated": true}.
 
 Hooks from your own ~/.deimos/settings.json always run. Commands a project
 defines (hooks and verify.commands) run only after you approve them once;
@@ -33,6 +35,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import signal
 import subprocess
 from dataclasses import dataclass
 
@@ -42,6 +45,7 @@ from settings import load_layers
 EVENTS = ("pre_tool", "post_tool", "post_edit", "on_stop")
 DEFAULT_TIMEOUT = 60
 OUTPUT_LIMIT = 4000
+ENV_LIMIT = 30000  # characters; Linux refuses variables over 128 KiB, older Windows over 32 KiB
 TRUST_FILE = LOCAL_DIR / "trusted_projects.json"
 
 
@@ -177,10 +181,13 @@ class HookRunner:
             return []
         payload = {"event": event, "tool": tool_name, "inputs": inputs or {}, "files": files or [],
                    "result": (result or "")[:OUTPUT_LIMIT]}
+        tool_input = json.dumps(inputs or {})
+        if len(tool_input) > ENV_LIMIT:
+            tool_input = '{"truncated": true}'
         env = dict(os.environ,
                    DEIMOS_EVENT=event,
                    DEIMOS_TOOL=tool_name or "",
-                   DEIMOS_TOOL_INPUT=json.dumps(inputs or {}),
+                   DEIMOS_TOOL_INPUT=tool_input,
                    DEIMOS_FILES=" ".join(_quote(f) for f in files or []))
         results = []
         for hook in hooks:
@@ -191,18 +198,39 @@ class HookRunner:
 
     def _run_one(self, hook: Hook, payload: dict, env: dict) -> HookResult:
         try:
-            proc = subprocess.run(hook.command, shell=True, cwd=self.cwd, env=env,
-                                  input=json.dumps(payload), capture_output=True, text=True,
-                                  timeout=hook.timeout)
-            output = (proc.stdout + proc.stderr).strip()
-            code = proc.returncode
-        except subprocess.TimeoutExpired:
-            output, code = f"timed out after {hook.timeout}s", 124
+            group = {} if os.name == "nt" else {"start_new_session": True}
+            proc = subprocess.Popen(hook.command, shell=True, cwd=self.cwd, env=env, stdin=subprocess.PIPE,
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                    encoding="utf-8", errors="replace", **group)
+            try:
+                out, err = proc.communicate(json.dumps(payload), timeout=hook.timeout)
+                output, code = (out + err).strip(), proc.returncode
+            except subprocess.TimeoutExpired:
+                output, code = f"timed out after {hook.timeout}s", 124
+            finally:
+                if proc.poll() is None:  # timeout or Ctrl+C
+                    _kill_tree(proc)
         except OSError as e:
             output, code = str(e), 127
         if len(output) > OUTPUT_LIMIT:
             output = output[:OUTPUT_LIMIT // 2] + "\n[...]\n" + output[-OUTPUT_LIMIT // 2:]
         return HookResult(hook, code, output)
+
+
+def _kill_tree(proc: subprocess.Popen):
+    """Kill the shell and what it started; killing only the shell leaves the real command running."""
+    try:
+        if os.name == "nt":
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True, timeout=30)
+        else:
+            os.killpg(proc.pid, signal.SIGKILL)
+    except (OSError, subprocess.SubprocessError):
+        pass
+    proc.kill()
+    try:
+        proc.communicate(timeout=5)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
 
 
 def _quote(path: str) -> str:
