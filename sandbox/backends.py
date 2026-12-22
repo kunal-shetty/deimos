@@ -483,10 +483,13 @@ class E2BBackend(Backend):
     def _upload(self):
         buf = io.BytesIO()
         total = 0
+        root = Path(self.policy.workspace).resolve()
         with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
             for path in _walk(self.policy.workspace):
                 if is_env_file(path.name):
                     continue
+                if path.is_symlink() and root not in path.resolve().parents:
+                    continue  # never upload what a link outside the project points to
                 total += path.stat().st_size
                 if total > MAX_UPLOAD_BYTES:
                     raise RuntimeError("project is too large to upload to E2B (over 200 MB)")
@@ -552,8 +555,9 @@ class E2BBackend(Backend):
 
 
 def _walk(root: str):
+    from tools.base import is_dir_link  # not at the top: it loads every tool
     for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS]
+        dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS and not is_dir_link(os.path.join(dirpath, d))]
         for name in filenames:
             yield Path(dirpath, name)
 
