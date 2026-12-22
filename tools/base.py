@@ -13,6 +13,29 @@ class FileChange:
     new: str
 
 
+def read_raw(path: str) -> str:
+    """A UTF-8 file's text with its line endings as they are on disk."""
+    with open(path, "r", encoding="utf-8", newline="") as f:
+        return f.read()
+
+
+def write_raw(path: str, text: str):
+    """Write text without translating line endings. Encodes first, so a failure leaves the file as it was."""
+    data = text.encode("utf-8")
+    with open(path, "wb") as f:
+        f.write(data)
+
+
+def to_lf(text: str) -> str:
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def main_newline(text: str) -> str:
+    """The line ending most of the text uses."""
+    crlf = text.count("\r\n")
+    return "\r\n" if crlf and crlf * 2 >= text.count("\n") else "\n"
+
+
 class BaseTool(ABC):
     """Abstract base class for all Deimos tools."""
 
