@@ -15,7 +15,8 @@ This document tracks known architectural weaknesses, bugs, and planned improveme
 
 ## Agent infrastructure: known limits (November 2026)
 
-- **Docker backend is untested against a live daemon**: unit tests cover command construction. E2B was verified live on 2026-11-17 (upload, pip install from PyPI, pytest, file sync back, example.com blocked).
+- **Docker backend is verified on Windows only**: real containers were tested on 2026-12-22 with Docker 29.1 (egress, timeouts, protected files, cleanup). Linux and macOS hosts and Docker older than 28 are untested. On Windows, `.env` can still be read inside the sandbox under another case (`.ENV`), as can `.env` files created after the container starts.
+- **E2B** was verified live on 2026-11-17 (upload, pip install from PyPI, pytest, file sync back, example.com blocked).
 - **Local sandbox fallback is not isolation**: it scrubs env vars and sets proxy variables, which programs may ignore. Permissions treat it as unsandboxed.
 - **E2B sync**: files the command deletes in the VM aren't deleted locally; blocked hosts aren't named in the result (curl just fails).
 - **No Firecracker backend of our own**: microVM isolation comes from E2B (Firecracker) or a Kata Docker runtime. Firecracker directly needs Linux + KVM.
