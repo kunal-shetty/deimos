@@ -184,8 +184,9 @@ class BgCommand(Command):
         if not text:
             state.ui.error(f"Usage: {self.usage}")
             return
+        from llm.costs import METER
         try:
-            job = jobs.submit(text, open_pr=open_pr)
+            job = jobs.submit(text, open_pr=open_pr, budget=METER.override("task"))
         except RuntimeError as e:
             state.ui.error(str(e))
             return
@@ -206,6 +207,48 @@ class JobsCommand(Command):
 
 
 # ── observability ────────────────────────────────────────────────────────────
+
+class BudgetCommand(Command):
+    name = "budget"
+    description = "Show what this session has cost, or set a spending limit in dollars"
+    usage = "/budget [amount | task <amount> | session <amount> | off]"
+
+    def run(self, args, state):
+        from llm.costs import METER, SCOPES, format_usd, parse_usd
+        words = args.lower().split()
+        if not words:
+            self._show(state)
+            return
+        scopes = (words.pop(0),) if words[0] in SCOPES else ()
+        if len(words) != 1:
+            state.ui.error(f"Usage: {self.usage}")
+            return
+        try:
+            amount = None if words[0] == "off" else parse_usd(words[0])
+        except ValueError as e:
+            state.ui.error(f"{e}. Usage: {self.usage}")
+            return
+        # A bare amount limits each request; a bare "off" lifts both limits
+        for scope in scopes or (SCOPES if amount is None else ("task",)):
+            METER.set_limit(scope, amount)
+            what = "each request" if scope == "task" else "the whole session"
+            state.ui.success(f"Limit for {what}: {format_usd(amount) if amount else 'none'} (until you quit Deimos)")
+
+    def _show(self, state):
+        from llm.costs import METER, BudgetExceeded, format_usd
+        try:
+            limits = METER.limits()
+        except BudgetExceeded as e:
+            state.ui.error(str(e))
+            return
+        state.ui.info(f"This session: {METER.session.describe()}. Last request: {METER.task_totals.describe()}.")
+        for model, u in sorted(METER.session.models.items(), key=lambda m: -m[1].cost):
+            cost = "price unknown" if u.unpriced == u.calls else format_usd(u.cost) + ("+" if u.unpriced else "")
+            state.ui.info(f"  {model}: {cost}, {u.calls} call{'s' if u.calls != 1 else ''}, "
+                          f"{u.input_tokens:,} tokens in, {u.output_tokens:,} out")
+        shown = {scope: format_usd(v) if v else "none" for scope, v in limits.items()}
+        state.ui.info(f"Limits: {shown['task']} per request, {shown['session']} per session. {self.usage}")
+
 
 class TraceCommand(Command):
     name = "trace"
@@ -321,5 +364,5 @@ class IndexCommand(Command):
 
 ADVANCED_COMMANDS = [
     SandboxCommand, GuardrailsCommand, SnapshotsCommand, RollbackCommand, SpecCommand, BestOfCommand,
-    BgCommand, JobsCommand, TraceCommand, MCPCommand, ProceduresCommand, ConsolidateCommand, IndexCommand,
+    BgCommand, JobsCommand, BudgetCommand, TraceCommand, MCPCommand, ProceduresCommand, ConsolidateCommand, IndexCommand,
 ]
