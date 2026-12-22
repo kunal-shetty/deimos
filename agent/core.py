@@ -287,6 +287,7 @@ class Agent:
         if self._unverified:
             message += " They have not been checked."
         self.ui.error(message + " Raise the limit with /budget, then say \"continue\".")
+        self.ctx.close_open_calls()
         if self.ctx.messages and self.ctx.messages[-1]["role"] == "user":
             self.ctx.add_assistant("(Stopped here because the spending limit was reached. The work isn't finished.)")
 
@@ -420,6 +421,8 @@ class Agent:
                         if new_inputs and "error" not in new_inputs:
                             call["inputs"] = new_inputs
                             result = self._execute_tool(call["name"], new_inputs)
+                    except BudgetExceeded:
+                        break  # keep the failed result, so the call is answered; the next step stops the turn
                     except Exception:
                         pass  # fall through to the retry counter below
 
