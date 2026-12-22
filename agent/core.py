@@ -685,6 +685,9 @@ class Agent:
 
     def undo_last_turn(self):
         """Restore the files changed in the most recent checkpointed turn."""
+        if self.checkpoints.list():
+            # Undo overwrites edits the user made since; a snapshot keeps those recoverable
+            self._snapshot_before("/undo", {}, every_call=True)
         result = self.checkpoints.undo()
         if result and (result.restored or result.deleted):
             files = ", ".join(result.restored + result.deleted)
