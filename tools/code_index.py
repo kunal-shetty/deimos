@@ -23,7 +23,7 @@ import threading
 import warnings
 from dataclasses import asdict, dataclass
 
-from .base import BaseTool
+from .base import BaseTool, is_dir_link
 
 INDEX_FILE = os.path.join(".deimos", "index.json")
 SKIP_DIRS = {".git", ".deimos", "node_modules", "__pycache__", ".venv", "venv", "dist", "build", "target",
@@ -184,7 +184,8 @@ class CodeIndex:
     def _walk(self, start: str):
         count = 0
         for dirpath, dirnames, filenames in os.walk(start):
-            dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS and not d.startswith("."))
+            dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS and not d.startswith(".")
+                                 and not is_dir_link(os.path.join(dirpath, d)))
             for name in sorted(filenames):
                 if os.path.splitext(name)[1].lower() in LANG_BY_EXT:
                     count += 1
