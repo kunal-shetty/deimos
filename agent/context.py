@@ -3,6 +3,13 @@ from config import CONTEXT_SAFE_LIMIT
 
 MessageRole = Literal["user", "assistant"]
 
+INTERRUPTED_RESULT = "Error: interrupted before this tool call finished; it may have partly run."
+TRUNCATED_NOTE = (
+    "[System: your last reply hit the output token limit before its tool call was complete, so nothing "
+    "ran. Continue with smaller steps: for a large file, write a first part, then add to it with edits.]"
+)
+MAX_TRUNCATIONS = 2  # in a row, before the reply is taken as final
+
 
 class Context:
     """Manages the conversation message history for the agent loop."""
@@ -38,16 +45,24 @@ class Context:
 
     def add_tool_result(self, tool_use_id: str, result: str):
         """Append a tool result as a user turn (Anthropic format)."""
-        self._messages.append({
-            "role": "user",
-            "content": [
-                {
-                    "type": "tool_result",
-                    "tool_use_id": tool_use_id,
-                    "content": result,
-                }
-            ],
-        })
+        self._messages.append(_tool_result(tool_use_id, result))
+
+    def close_open_calls(self):
+        """
+        Answer tool calls that never got a result (Ctrl+C or an error in the
+        middle of a step). Providers reject a history with unanswered calls.
+        """
+        fixed = []
+        pending: list[str] = []
+        for msg in self._messages:
+            answered = _result_ids(msg)
+            if pending and not answered:
+                fixed += [_tool_result(i, INTERRUPTED_RESULT) for i in pending]
+                pending = []
+            pending = [i for i in pending if i not in answered] + _call_ids(msg)
+            fixed.append(msg)
+        fixed += [_tool_result(i, INTERRUPTED_RESULT) for i in pending]
+        self._messages[:] = fixed
 
     @property
     def messages(self) -> list[dict]:
@@ -113,19 +128,39 @@ class Context:
         self._transient = {}
 
 
-def _count_tool_calls(msg: dict) -> int:
-    """Count tool calls in an assistant message (OpenAI dict or Anthropic blocks)."""
+def bad_arguments(call: dict) -> str | None:
+    """The error to return for a tool call whose arguments weren't valid JSON, else None."""
+    if not call.get("invalid"):
+        return None
+    return (f"Error: the arguments for {call['name']} weren't a valid JSON object, so it did not run. "
+            f"Received: {str(call['invalid'])[:500]}")
+
+
+def _tool_result(tool_use_id: str, result: str) -> dict:
+    return {"role": "user", "content": [{"type": "tool_result", "tool_use_id": tool_use_id, "content": result}]}
+
+
+def _call_ids(msg: dict) -> list[str]:
+    """Ids of the tool calls in an assistant message (OpenAI dict or Anthropic blocks)."""
     if msg["role"] != "assistant":
-        return 0
+        return []
     content = msg["content"]
     if isinstance(content, dict):
-        return len(content.get("tool_calls") or [])
+        return [c.get("id") for c in content.get("tool_calls") or []]
     if isinstance(content, list):
-        return sum(1 for item in content if isinstance(item, dict) and item.get("type") == "tool_use")
-    return 0
+        return [b.get("id") for b in content if isinstance(b, dict) and b.get("type") == "tool_use"]
+    return []
+
+
+def _result_ids(msg: dict) -> list[str]:
+    if msg["role"] != "user" or not isinstance(msg["content"], list):
+        return []
+    return [b.get("tool_use_id") for b in msg["content"] if isinstance(b, dict) and b.get("type") == "tool_result"]
+
+
+def _count_tool_calls(msg: dict) -> int:
+    return len(_call_ids(msg))
 
 
 def _count_tool_results(msg: dict) -> int:
-    if msg["role"] != "user" or not isinstance(msg["content"], list):
-        return 0
-    return sum(1 for item in msg["content"] if isinstance(item, dict) and item.get("type") == "tool_result")
+    return len(_result_ids(msg))
