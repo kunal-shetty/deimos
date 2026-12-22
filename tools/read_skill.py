@@ -25,7 +25,8 @@ class ReadSkillTool(BaseTool):
 
     def run(self, skill_name: str) -> str:
         skill_path = os.path.join(SKILLS_DIR, skill_name, "SKILL.md")
-        if not os.path.isfile(skill_path):
+        inside = os.path.dirname(os.path.dirname(os.path.abspath(skill_path))) == SKILLS_DIR
+        if not inside or not os.path.isfile(skill_path):
             return f"Error: No skill found named '{skill_name}'. Use list_skills to see available skills."
         try:
             with open(skill_path, "r", encoding="utf-8") as f:
