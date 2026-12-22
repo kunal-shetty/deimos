@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import secrets
+import socketserver
 import threading
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -21,12 +22,20 @@ from auth.manager import AuthError, AuthManager
 TIMEOUT_SECONDS = 600
 
 
+class _Server(ThreadingHTTPServer):
+    def server_bind(self):
+        # HTTPServer.server_bind also looks up the host's full name (socket.getfqdn), a
+        # reverse-DNS query that can stall for many seconds on macOS. Nothing here needs it.
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+
+
 def run_login(auth: AuthManager, open_browser: bool = True, timeout: float = TIMEOUT_SECONDS,
               announce=print) -> bool:
     """Serve the page until the user signs in (True), or the timeout/Ctrl+C (False)."""
     token = secrets.token_urlsafe(24)
     done = threading.Event()
-    server = ThreadingHTTPServer(("127.0.0.1", 0), _handler(auth, token, done))
+    server = _Server(("127.0.0.1", 0), _handler(auth, token, done))
     host = f"127.0.0.1:{server.server_address[1]}"
     url = f"http://{host}/?t={token}"
     threading.Thread(target=server.serve_forever, daemon=True).start()
