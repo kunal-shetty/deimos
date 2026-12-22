@@ -106,7 +106,7 @@ def write_spec(llm, task: str, context: str = "", cwd: str | None = None) -> Spe
     data = llm.complete_json(system=SPEC_SYSTEM, messages=[{
         "role": "user", "content": SPEC_PROMPT.format(task=task, context=context or "(none)")}],
         max_tokens=2000)
-    if not isinstance(data, dict) or "error" in data and len(data) == 1:
+    if not isinstance(data, dict) or ("error" in data and "requirements" not in data):
         data = {"title": task[:60], "goal": task, "acceptance_criteria": [task]}
     folder = os.path.join(cwd or os.getcwd(), SPEC_DIR)
     os.makedirs(folder, exist_ok=True)
