@@ -1,5 +1,5 @@
 import os
-from .base import BaseTool
+from .base import BaseTool, is_dir_link
 
 # Directories to always skip when walking a tree
 IGNORE_DIRS = {
@@ -8,10 +8,6 @@ IGNORE_DIRS = {
 }
 
 MAX_ENTRIES = 500
-
-
-def _is_link(path: str) -> bool:
-    return os.path.islink(path) or getattr(os.path, "isjunction", lambda p: False)(path)
 
 
 class ListDirectoryTool(BaseTool):
@@ -82,6 +78,6 @@ class ListDirectoryTool(BaseTool):
             lines.append(f"{prefix}{connector}{entry}{'/' if is_dir else ''}")
             count[0] += 1
 
-            if is_dir and not _is_link(full_path):  # a link may lead out of the project, or loop
+            if is_dir and not is_dir_link(full_path):  # a link may lead out of the project, or loop
                 extension = "    " if is_last else "│   "
                 self._walk(full_path, prefix + extension, depth + 1, max_depth, lines, count)
