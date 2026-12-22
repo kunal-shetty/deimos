@@ -1,4 +1,5 @@
 from llm.client import fast_llm
+from memory.redact import redact
 from memory.supabase_client import get_client
 ARCHIVE_BATCH_SIZE = 3    # compress into level-1 after 3 episodic summaries
 ARCHIVE_L2_BATCH_SIZE = 3  # compress into level-2 after 3 level-1 archives
@@ -22,6 +23,14 @@ TITLE_PROMPT = (
 )
 
 
+# Context added to user turns by Agent._turn_message and MemoryManager.detect_and_inject_project.
+# It came from memory, so it must not be summarized or learned from again.
+CONTEXT_PREFIX = "[Context added by Deimos for this message"
+USER_MARKER = "\n\n[User message]\n"
+PROJECT_PREFIX = "[System: The following facts about the current project"
+PROJECT_REPLY = "Understood — I've loaded the context for "
+
+
 class EpisodicMemory:
     def __init__(self, user_id: str):
         self.user_id = user_id
@@ -39,7 +48,7 @@ class EpisodicMemory:
     def save_summary(self, conversation_id: str | None, summary: str):
         """Store a summary and roll older summaries up into archives when due."""
         self.client.table("episodic_memories").insert({
-            "user_id": self.user_id, "conversation_id": conversation_id, "summary": summary,
+            "user_id": self.user_id, "conversation_id": conversation_id, "summary": redact(summary),
         }).execute()
         self._maybe_compress()
 
@@ -108,13 +117,22 @@ class EpisodicMemory:
             self._maybe_compress_level("archive_memories", 1, 2, ARCHIVE_L2_BATCH_SIZE)
 
 
+def without_context(text: str) -> str:
+    """A turn's own words: "" for injected project facts, the user's message for a user turn."""
+    if text.startswith((PROJECT_PREFIX, PROJECT_REPLY)):
+        return ""
+    if text.startswith(CONTEXT_PREFIX) and USER_MARKER in text:
+        return text.split(USER_MARKER, 1)[1]
+    return text
+
+
 def _messages_to_transcript(messages: list[dict]) -> str:
     lines = []
     for msg in messages:
         role = msg.get("role", "")
         content = msg.get("content", "")
         if isinstance(content, str):
-            text = content
+            text = without_context(content)
         elif isinstance(content, dict):
             text = content.get("content") or ""
             if content.get("tool_calls"):
