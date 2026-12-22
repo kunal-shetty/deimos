@@ -22,7 +22,8 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass, field
-from pathlib import Path
+
+from settings import settings_root
 
 # Package registries and GitHub: enough to install dependencies and clone.
 DEFAULT_EGRESS = (
@@ -67,27 +68,6 @@ class SandboxPolicy:
         net = "blocked" if not self.egress else f"allowlist ({len(self.egress)} hosts)"
         return (f"backend={self.backend} workspace={self.workspace_mode} network={net} "
                 f"secrets={len(self.secrets)} timeout={self.timeout}s")
-
-
-def settings_root(cwd: str | None = None) -> str:
-    """
-    The directory whose .deimos/settings.json governs `cwd`. A linked git
-    worktree (background jobs, sub-agents) has no copy of that uncommitted
-    file, so it falls back to the main checkout's instead of the defaults.
-    """
-    root = os.path.abspath(cwd or os.getcwd())
-    if os.path.isfile(os.path.join(root, ".deimos", "settings.json")):
-        return root
-    try:
-        link = Path(root, ".git").read_text(encoding="utf-8").strip()
-    except (OSError, UnicodeDecodeError):
-        return root  # not a linked worktree
-    if not link.startswith("gitdir:"):
-        return root
-    git_dir = Path(root, link[len("gitdir:"):].strip())
-    if git_dir.parent.name == "worktrees" and git_dir.parent.parent.name == ".git":
-        return os.path.abspath(git_dir.parent.parent.parent)
-    return root
 
 
 def _strings(value) -> tuple[str, ...]:
