@@ -18,6 +18,11 @@ RG_TIMEOUT = 20
 _RG_PATH = shutil.which("rg")
 
 
+def _display_base(root: str) -> str:
+    """What result paths are relative to: the searched directory, or a searched file's directory."""
+    return root if os.path.isdir(root) else os.path.dirname(root)
+
+
 class SearchCodebaseTool(BaseTool):
     kind = "read"
     name = "search_codebase"
@@ -72,7 +77,7 @@ class SearchCodebaseTool(BaseTool):
 
     def _search_ripgrep(self, pattern: str, root: str, file_extension: str | None,
                          case_sensitive: bool) -> str | None:
-        cmd = [_RG_PATH, "--line-number", "--no-heading", "--color=never",
+        cmd = [_RG_PATH, "--line-number", "--no-heading", "--color=never", "--with-filename", "--null",
                "--max-count", str(MAX_MATCHES)]
 
         if not case_sensitive:
@@ -80,11 +85,12 @@ class SearchCodebaseTool(BaseTool):
         if file_extension:
             cmd.extend(["--type-add", f"custom:*.{file_extension.lstrip('.')}", "--type", "custom"])
 
-        cmd.extend([pattern, root])
+        # -e and --: a pattern like "--pre=program" must never be read as an option
+        cmd.extend(["-e", pattern, "--", root])
 
         try:
             proc = subprocess.run(
-                cmd, capture_output=True, text=True, timeout=RG_TIMEOUT,
+                cmd, capture_output=True, encoding="utf-8", errors="replace", timeout=RG_TIMEOUT,
             )
         except subprocess.TimeoutExpired:
             return f"Error: ripgrep search timed out after {RG_TIMEOUT}s"
@@ -99,13 +105,15 @@ class SearchCodebaseTool(BaseTool):
         if not output:
             return f"No matches found for pattern: {pattern}"
 
-        lines = output.splitlines()
+        lines = output.split("\n")
+        base = _display_base(root)
         formatted = []
         for line in lines[:MAX_MATCHES]:
-            # rg output: /abs/path:line_num:content
+            # rg output: /abs/path NUL line_num:content
             try:
-                file_path, line_num, content = line.split(":", 2)
-                rel_path = os.path.relpath(file_path, root)
+                file_path, rest = line.split("\0", 1)
+                line_num, content = rest.split(":", 1)
+                rel_path = os.path.relpath(file_path, base)
                 formatted.append(f"{rel_path}:{line_num}: {content.strip()}")
             except ValueError:
                 formatted.append(line)
@@ -128,7 +136,9 @@ class SearchCodebaseTool(BaseTool):
         ext_suffix = f".{file_extension.lstrip('.')}" if file_extension else None
         matches = []
 
-        for dirpath, dirnames, filenames in os.walk(root):
+        base = _display_base(root)
+        tree = os.walk(root) if os.path.isdir(root) else [(base, [], [os.path.basename(root)])]
+        for dirpath, dirnames, filenames in tree:
             dirnames[:] = [d for d in dirnames if d not in IGNORE_DIRS and not d.startswith(".")]
 
             for filename in filenames:
@@ -136,6 +146,8 @@ class SearchCodebaseTool(BaseTool):
                     continue
 
                 full_path = os.path.join(dirpath, filename)
+                if full_path != root and os.path.islink(full_path):
+                    continue  # like ripgrep: a link may lead out of the project
                 try:
                     if os.path.getsize(full_path) > MAX_FILE_SIZE:
                         continue
@@ -143,14 +155,17 @@ class SearchCodebaseTool(BaseTool):
                     continue
 
                 try:
+                    with open(full_path, "rb") as f:
+                        if b"\0" in f.read(8192):
+                            continue  # binary
                     with open(full_path, "r", encoding="utf-8", errors="ignore") as f:
                         for line_num, line in enumerate(f, start=1):
                             if regex.search(line):
-                                rel_path = os.path.relpath(full_path, root)
+                                rel_path = os.path.relpath(full_path, base)
                                 matches.append(f"{rel_path}:{line_num}: {line.strip()}")
                                 if len(matches) >= MAX_MATCHES:
                                     break
-                except (UnicodeDecodeError, PermissionError):
+                except OSError:
                     continue
 
                 if len(matches) >= MAX_MATCHES:
