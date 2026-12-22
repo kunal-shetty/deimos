@@ -2,7 +2,7 @@ import os
 import re
 import shutil
 import subprocess
-from .base import BaseTool
+from .base import BaseTool, is_dir_link
 
 IGNORE_DIRS = {
     ".git", "node_modules", "__pycache__", ".venv", "venv",
@@ -139,7 +139,8 @@ class SearchCodebaseTool(BaseTool):
         base = _display_base(root)
         tree = os.walk(root) if os.path.isdir(root) else [(base, [], [os.path.basename(root)])]
         for dirpath, dirnames, filenames in tree:
-            dirnames[:] = [d for d in dirnames if d not in IGNORE_DIRS and not d.startswith(".")]
+            dirnames[:] = [d for d in dirnames if d not in IGNORE_DIRS and not d.startswith(".")
+                           and not is_dir_link(os.path.join(dirpath, d))]
 
             for filename in filenames:
                 if ext_suffix and not filename.endswith(ext_suffix):
