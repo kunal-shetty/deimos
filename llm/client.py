@@ -4,6 +4,7 @@ import threading
 import time
 import requests
 from config import LLM_API_KEY, LLM_MODEL, LLM_PROVIDER
+from llm.costs import METER
 from llm.providers import get_provider
 
 RETRY_ATTEMPTS = 5
@@ -43,7 +44,10 @@ class LLMClient:
         self.total_input_tokens += usage.get("prompt_tokens") or 0
         self.total_output_tokens += usage.get("completion_tokens") or 0
         details = usage.get("prompt_tokens_details") or {}
-        self.total_cached_tokens += (details.get("cached_tokens") if isinstance(details, dict) else 0) or 0
+        cached = (details.get("cached_tokens") if isinstance(details, dict) else 0) or 0
+        self.total_cached_tokens += cached
+        METER.record(self.provider.name, self.model, input=max(0, (usage.get("prompt_tokens") or 0) - cached),
+                     output=usage.get("completion_tokens") or 0, cached=cached, cost=usage.get("cost"))
 
     def set_model(self, model_name: str):
         """Switch the model used for subsequent completions."""
@@ -144,6 +148,7 @@ class LLMClient:
         text_parts = []
         tool_calls_acc: dict[int, dict] = {}
         finish_reason = None
+        usage = None  # the last report counts; some providers send it twice
 
         for line in response.iter_lines():
             if not line:
@@ -161,10 +166,7 @@ class LLMClient:
             except json.JSONDecodeError:
                 continue
 
-            if chunk.get("x_groq") and chunk["x_groq"].get("usage"):
-                self._track_usage(chunk["x_groq"]["usage"])
-            if chunk.get("usage"):
-                self._track_usage(chunk["usage"])
+            usage = chunk.get("usage") or (chunk.get("x_groq") or {}).get("usage") or usage
 
             choices = chunk.get("choices") or []
             if not choices:
@@ -195,6 +197,7 @@ class LLMClient:
                 if fn.get("arguments"):
                     tool_calls_acc[idx]["arguments"] += fn["arguments"]
 
+        self._track_usage(usage)
         text = "".join(text_parts) or None
 
         tool_calls = []
@@ -279,7 +282,8 @@ class LLMClient:
         return text or None
 
     def _post_with_retry(self, payload: dict, stream: bool = False) -> requests.Response:
-        """POST with exponential backoff on 429 rate limit responses."""
+        """POST with exponential backoff on 429 rate limit responses. Raises BudgetExceeded over budget."""
+        METER.check(self.provider.name, self.model)
         delay = RETRY_BASE_DELAY
         for attempt in range(1, RETRY_ATTEMPTS + 1):
             response = requests.post(self._url, headers=self._headers, json=payload,
