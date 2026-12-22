@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import os
 
+from agent.untrusted import wrap
 from llm.decide import DecisionError, get_decider
 
 DOC_EXTENSIONS = {".md", ".rst", ".txt", ".adoc"}
@@ -111,11 +112,22 @@ def needs_verification(files: list[str], request: str, decider=None) -> bool:
         return True  # when unsure, check
 
 
+def check_passed(command: str, result: str) -> bool:
+    """Whether a check command's tool result means success."""
+    if result.startswith("[exit 5]") and "pytest" in command:
+        return True  # pytest's "no tests collected": nothing failed
+    return not result.startswith(("[exit", "Error", "Denied", "User declined"))
+
+
+def timed_out(result: str) -> bool:
+    return result.startswith("Error: Command timed out")
+
+
 def failure_message(command: str, result: str, attempt: int, max_attempts: int) -> str:
     tail = "\n".join(result.strip().splitlines()[-60:])
     return (
         f"[System: verification failed after your changes (attempt {attempt}/{max_attempts}).\n"
-        f"$ {command}\n{tail}\n"
+        f"$ {command}\n{wrap('run_command', tail, 'check output')}\n"
         "Fix the cause of the failure (not the check itself, unless the check is wrong), "
         "then finish your answer.]"
     )
