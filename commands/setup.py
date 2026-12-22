@@ -88,6 +88,8 @@ def run_setup(env_file=ENV_FILE) -> bool:
 def check_key(provider: str, key: str) -> tuple[bool | None, set[str] | None]:
     """(key accepted?, available model ids). None means it couldn't be checked (e.g. offline)."""
     p = get_provider(provider)
+    if not key.isascii():  # e.g. pasted with smart quotes; it can't even be sent
+        return False, None
     if p.name == "anthropic":
         import anthropic
         try:
