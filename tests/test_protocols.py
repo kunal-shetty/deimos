@@ -1,6 +1,9 @@
 import json
+import socket
+import subprocess
 import sys
 import textwrap
+import time
 from unittest.mock import MagicMock
 
 import pytest
@@ -10,8 +13,11 @@ from tools.mcp_client import MCPManager, connect_all, load_server_configs, tool_
 from tools.registry import ToolRegistry
 
 SERVER = textwrap.dedent('''
-    from mcp.server.fastmcp import FastMCP
-    mcp = FastMCP("calc")
+    try:
+        from mcp.server.mcpserver import MCPServer  # mcp 2.x
+    except ImportError:
+        from mcp.server.fastmcp import FastMCP as MCPServer
+    mcp = MCPServer("calc")
 
     @mcp.tool()
     def add(a: int, b: int) -> int:
@@ -23,7 +29,26 @@ SERVER = textwrap.dedent('''
         """Upper-case some text."""
         return text.upper()
 
-    mcp.run()
+    @mcp.tool(annotations={"readOnlyHint": True})
+    def fail() -> str:
+        """Always fails."""
+        raise ValueError("boom")
+
+    import sys
+    if len(sys.argv) == 1:
+        mcp.run()
+    else:  # over HTTP, for callers that send the right header
+        import uvicorn
+        app = mcp.streamable_http_app()
+
+        async def guarded(scope, receive, send):
+            if scope["type"] == "http" and dict(scope["headers"]).get(b"x-key") != b"tok":
+                await send({"type": "http.response.start", "status": 401, "headers": []})
+                await send({"type": "http.response.body", "body": b""})
+                return
+            await app(scope, receive, send)
+
+        uvicorn.run(guarded, host="127.0.0.1", port=int(sys.argv[1]), log_level="error")
 ''')
 
 
@@ -51,15 +76,44 @@ def test_stdio_server_tools_become_deimos_tools(mcp_config):
     registry = ToolRegistry()
     status = connect_all(registry, cwd=str(mcp_config))
     try:
-        assert status == {"calc": "connected, 2 tool(s)"}, status
-        assert registry.mcp_tool_names() == ["mcp__calc__add", "mcp__calc__shout"]
+        assert status == {"calc": "connected, 3 tool(s)"}, status
+        assert registry.mcp_tool_names() == ["mcp__calc__add", "mcp__calc__fail", "mcp__calc__shout"]
         assert registry.is_deferred("mcp__calc__add")  # loaded on demand like other extras
         assert registry.dispatch("mcp__calc__add", {"a": 2, "b": 40}) == "42"
         assert registry.dispatch("mcp__calc__shout", {"text": "hi"}) == "HI"
         assert "[MCP server: calc] Add two numbers." in registry.get("mcp__calc__add").description
+        assert set(registry.get("mcp__calc__add").input_schema["properties"]) == {"a", "b"}
+        assert registry.get("mcp__calc__fail").kind == "read"
+        assert registry.get("mcp__calc__add").kind == "exec"
+        assert registry.dispatch("mcp__calc__fail", {}).startswith("Error:")
     finally:
         from tools.mcp_client import get_manager
         get_manager().close()
+
+
+def test_http_server_gets_the_configured_headers(mcp_config, monkeypatch):
+    monkeypatch.setenv("DEIMOS_T", "tok")
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    server = subprocess.Popen([sys.executable, str(mcp_config / "server.py"), str(port)])
+    try:
+        for _ in range(150):
+            try:
+                socket.create_connection(("127.0.0.1", port), timeout=1).close()
+                break
+            except OSError:
+                time.sleep(0.2)
+        manager = MCPManager()
+        url = f"http://127.0.0.1:{port}/mcp"
+        tools = {t.remote_name: t for t in manager.connect("web", {"url": url, "headers": {"X-Key": "${DEIMOS_T}"}})}
+        assert tools["add"].run(a=2, b=40) == "42"
+        manager.close()
+        with pytest.raises(RuntimeError):
+            manager.connect("web", {"url": url})
+    finally:
+        server.kill()
+        server.wait()
 
 
 def test_unreachable_server_reports_failure(tmp_path, monkeypatch):
