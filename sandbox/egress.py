@@ -56,6 +56,7 @@ def host_allowed(host: str, allow: tuple[str, ...]) -> bool:
 
 class _Handler(socketserver.StreamRequestHandler):
     server: "_Server"
+    rbufsize = 0  # bytes after the headers must stay in the socket for _pipe to forward
 
     def handle(self):
         try:
@@ -77,7 +78,9 @@ class _Handler(socketserver.StreamRequestHandler):
 
         if method.upper() == "CONNECT":
             host, _, port = target.rpartition(":")
-            host, port = host.strip("[]"), int(port or 443)
+            if not port.isdigit():
+                return self._reply(400, "Bad Request")
+            host, port = host.strip("[]"), int(port)
             if not self.server.check(host, port, "CONNECT"):
                 return self._reply(403, f"Blocked by Deimos egress policy: {host}")
             upstream = self._open(host, port)
@@ -88,10 +91,13 @@ class _Handler(socketserver.StreamRequestHandler):
             self._pipe(upstream)
             return
 
-        url = urlsplit(target)
+        try:
+            url = urlsplit(target)
+            port = url.port or (443 if url.scheme == "https" else 80)
+        except ValueError:
+            return self._reply(400, "Bad Request")
         if not url.hostname:
             return self._reply(400, "Proxy requests must use an absolute URL")
-        port = url.port or (443 if url.scheme == "https" else 80)
         if not self.server.check(url.hostname, port, method.upper()):
             return self._reply(403, f"Blocked by Deimos egress policy: {url.hostname}")
         upstream = self._open(url.hostname, port)
@@ -100,15 +106,19 @@ class _Handler(socketserver.StreamRequestHandler):
         path = url.path or "/"
         if url.query:
             path += "?" + url.query
-        kept = [h for h in headers if not h.lower().startswith((b"proxy-", b"connection:"))]
-        upstream.sendall(f"{method} {path} {version}\r\n".encode("latin-1") + b"".join(kept)
+        # Host is rewritten to the checked name: otherwise a request to an allowed host on a
+        # shared CDN could name a blocked site in its Host header.
+        kept = [h for h in headers if not h.lower().startswith((b"proxy-", b"connection:", b"host:", b"host "))]
+        host = f"[{url.hostname}]" if ":" in url.hostname else url.hostname
+        host += f":{url.port}" if url.port else ""
+        upstream.sendall(f"{method} {path} {version}\r\nHost: {host}\r\n".encode("latin-1") + b"".join(kept)
                          + b"Connection: close\r\n\r\n")
         self._pipe(upstream)
 
     def _open(self, host: str, port: int):
         try:
             return socket.create_connection((host, port), timeout=CONNECT_TIMEOUT)
-        except OSError:
+        except (OSError, ValueError):  # ValueError: a name that can't be encoded for DNS
             return None
 
     def _pipe(self, upstream: socket.socket):
@@ -132,7 +142,8 @@ class _Handler(socketserver.StreamRequestHandler):
     def _reply(self, code: int, text: str):
         body = (text + "\n").encode()
         try:
-            self.wfile.write(f"HTTP/1.1 {code} {text.split(':')[0]}\r\nContent-Type: text/plain\r\n"
+            # The reason line keeps the host: for CONNECT it is all that clients show
+            self.wfile.write(f"HTTP/1.1 {code} {text}\r\nContent-Type: text/plain\r\n"
                              f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode() + body)
         except OSError:
             pass
@@ -142,9 +153,10 @@ class _Server(socketserver.ThreadingTCPServer):
     daemon_threads = True
     allow_reuse_address = True
 
-    def __init__(self, addr, allow: tuple[str, ...]):
+    def __init__(self, addr, allow: tuple[str, ...], log_blocked: bool = False):
         super().__init__(addr, _Handler)
         self.allow = allow
+        self.log_blocked = log_blocked
         self.events: list[EgressEvent] = []
         self._lock = threading.Lock()
 
@@ -153,6 +165,8 @@ class _Server(socketserver.ThreadingTCPServer):
         with self._lock:
             self.events.append(EgressEvent(time.time(), host, port, ok, method))
             del self.events[:-500]
+        if self.log_blocked and not ok:
+            print(f"blocked {method} {host}:{port}", flush=True)  # the Docker backend reads this
         return ok
 
 
@@ -216,7 +230,7 @@ def main(argv=None):
     parser.add_argument("--port", type=int, default=3128)
     parser.add_argument("--allow", action="append", default=[])
     args = parser.parse_args(argv)
-    server = _Server((args.host, args.port), tuple(args.allow))
+    server = _Server((args.host, args.port), tuple(args.allow), log_blocked=True)
     print(f"egress proxy on {args.host}:{args.port}, allowing {len(args.allow)} host pattern(s)", flush=True)
     server.serve_forever()
 
