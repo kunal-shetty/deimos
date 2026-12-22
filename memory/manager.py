@@ -1,21 +1,36 @@
 """
 MemoryManager — orchestrates working/episodic/semantic/active/project memory.
+
+
+Losing the database mid-session (offline, signed out) never interrupts the
+agent: what couldn't be loaded or saved is skipped, with one warning.
 """
+
+import logging
+import time
+
+import httpx
 
 from memory.supabase_client import get_client, validate_schema
 from memory.conversation import ConversationStore
-from memory.episodic import EpisodicMemory
+from memory.episodic import EpisodicMemory, without_context
 from memory.semantic import SemanticMemory
 from memory.project import ProjectMemory
 from memory.active import score_message_async
 from memory.recall import MemoryRecall, format_recall
 
 CORE_FACTS = 8  # facts always in the prompt when per-message recall is available
+PAUSE_AFTER_TIMEOUT = 60  # seconds to leave a database alone that isn't answering
+
+log = logging.getLogger("deimos.memory")
+
 
 class MemoryManager:
     """Top-level memory coordinator for a single user session."""
 
     enabled = True
+    _failing = False
+    _paused_until = 0.0
 
     def __init__(self, user_id: str, resume_id: str | None = None):
         # Validate database schema before initializing stores
@@ -55,6 +70,23 @@ class MemoryManager:
                 ) from e
             raise
 
+    def _quietly(self, what: str, fn, *args, default=None, **kwargs):
+        """Run a memory operation; on failure warn (once until one works again) and return `default`."""
+        if time.monotonic() < self._paused_until:
+            return default
+        try:
+            result = fn(*args, **kwargs)
+        except Exception as e:
+            if isinstance(e, httpx.TimeoutException):
+                self._paused_until = time.monotonic() + PAUSE_AFTER_TIMEOUT
+            if not self._failing:
+                log.warning("Long-term memory is unavailable for now (couldn't %s): %s",
+                            what, getattr(e, "message", None) or e)
+            self._failing = True
+            return default
+        self._failing = False
+        return result
+
     # ── Startup: build enriched system prompt ──────────────────────────────────
 
     def build_memory_context(self) -> str | None:
@@ -62,7 +94,7 @@ class MemoryManager:
 
         # With search available, only the most confident facts load up front;
         # the rest are recalled per message when they're relevant.
-        facts = self.semantic.get_all_facts()
+        facts = self._quietly("load facts", self.semantic.get_all_facts, default=[])
         if self.search_available:
             facts = facts[:CORE_FACTS]
         if facts:
@@ -70,11 +102,11 @@ class MemoryManager:
             lines = "\n".join(f"- {f['key']}: {f['value']}" for f in facts)
             sections.append(f"### What you know about the user\n{lines}")
 
-        known_projects = self.project.get_known_projects()
+        known_projects = self._quietly("load projects", self.project.get_known_projects)
         if known_projects:
             sections.append(f"### Known projects\n" + "\n".join(f"- {p}" for p in known_projects))
 
-        recent_summaries = self.episodic.get_recent_summaries(limit=3)
+        recent_summaries = self._quietly("load summaries", self.episodic.get_recent_summaries, limit=3)
         if recent_summaries:
             joined = "\n\n".join(
                 f"Session {i+1} ago: {s}" for i, s in enumerate(recent_summaries)
@@ -82,11 +114,11 @@ class MemoryManager:
             sections.append(f"### Recent conversation history\n{joined}")
 
         # Level-2 first (broadest), then level-1 (more specific)
-        archive_l2 = self.episodic.get_latest_archive(level=2)
+        archive_l2 = self._quietly("load summaries", self.episodic.get_latest_archive, level=2)
         if archive_l2:
             sections.append(f"### Long-term context (consolidated)\n{archive_l2}")
         else:
-            archive_l1 = self.episodic.get_latest_archive(level=1)
+            archive_l1 = self._quietly("load summaries", self.episodic.get_latest_archive, level=1)
             if archive_l1:
                 sections.append(f"### Longer-term context\n{archive_l1}")
 
@@ -108,10 +140,10 @@ class MemoryManager:
         into the context as a system-level message.
         Only runs once per unique project detection to avoid repeat injections.
         """
-        detected = self.project.detect_project(user_input)
+        detected = self._quietly("look up projects", self.project.detect_project, user_input)
         if detected and detected != self._active_project:
             self._active_project = detected
-            block = self.project.as_prompt_block(detected)
+            block = self._quietly("load project facts", self.project.as_prompt_block, detected)
             if block:
                 # Inject as a user→assistant pair so it's visible in the message history
                 ctx.add_user(
@@ -141,6 +173,8 @@ class MemoryManager:
             role = row["role"]
             content = row["content"]
             if role == "tool":
+                if not isinstance(content, dict):
+                    continue
                 restored.append({
                     "role": "user",
                     "content": [{
@@ -153,7 +187,7 @@ class MemoryManager:
                 restored.append({"role": "assistant", "content": content})
             else:
                 restored.append({"role": "user", "content": content})
-        return restored
+        return _pair_tool_results(restored)
 
     # ── Per-turn persistence ─────────────────────────────────────────────────
 
@@ -162,7 +196,8 @@ class MemoryManager:
         Persist a message turn. User messages are scored for importance on a
         background thread (non-blocking); the row is patched when scoring lands.
         """
-        message_id = self.conversations.save_message(role, content, importance=0, summary=None)
+        message_id = self._quietly("save a message", self.conversations.save_message, role, content,
+                                   importance=0, summary=None)
 
         if role == "user" and message_id and isinstance(content, str) and content.strip():
             def _apply(importance: int, summary: str | None):
@@ -210,7 +245,9 @@ class MemoryManager:
                         parts.append(clip(item))
                 content = "\n".join(parts)
             else:
-                content = clip(content)
+                content = clip(without_context(content) if isinstance(content, str) else content)
+                if not content:
+                    continue
             transcript.append(f"{m['role']}: {content}")
 
         full_text = "\n".join(transcript)[-self.SEGMENT_TOTAL_CHARS:]
@@ -244,11 +281,11 @@ class MemoryManager:
     def current_title(self) -> str | None:
         if not self.conversation_id:
             return None
-        conv = self.conversations.get_conversation(self.conversation_id)
+        conv = self._quietly("load the title", self.conversations.get_conversation, self.conversation_id)
         return conv.get("title") if conv else None
 
     def set_title(self, title: str):
-        self.conversations.set_title(title)
+        self._quietly("save the title", self.conversations.set_title, title)
 
     def get_facts(self) -> list[dict]:
         return self.semantic.get_all_facts()
@@ -265,19 +302,51 @@ class MemoryManager:
     # ── Shutdown ─────────────────────────────────────────────────────────────
 
     def end_session(self, ctx_messages: list[dict]):
-        if not ctx_messages:
-            self.conversations.end_conversation()
-            return None
+        # Each step is separate: one failing must not lose what the others would save
+        self._paused_until = 0.0
+        title = None
+        if ctx_messages:
+            conversation_id = self.conversations.conversation_id
 
-        conversation_id = self.conversations.conversation_id
+            title = self._quietly("write a title", self.episodic.generate_title, ctx_messages)
+            if title:
+                self.set_title(title)
 
-        title = self.episodic.generate_title(ctx_messages)
-        if title:
-            self.conversations.set_title(title)
-
-        self.episodic.summarize_conversation(conversation_id, ctx_messages)
-        self.semantic.extract_and_store(ctx_messages)
-        self.project.extract_and_store(ctx_messages)
-        self.conversations.end_conversation()
+            self._quietly("summarize the session", self.episodic.summarize_conversation,
+                          conversation_id, ctx_messages)
+            self._quietly("save facts", self.semantic.extract_and_store, ctx_messages)
+            self._quietly("save project facts", self.project.extract_and_store, ctx_messages)
+        self._quietly("end the conversation", self.conversations.end_conversation)
 
         return title
+
+
+def _pair_tool_results(messages: list[dict]) -> list[dict]:
+    """
+    Give every tool call exactly one result, directly after it. Providers reject
+    a history without that, and a session that was interrupted, or went offline,
+    has gaps.
+    """
+    def result_ids(msg):
+        blocks = msg["content"] if msg["role"] == "user" and isinstance(msg["content"], list) else []
+        return [b.get("tool_use_id") for b in blocks if isinstance(b, dict) and b.get("type") == "tool_result"]
+
+    out, i = [], 0
+    while i < len(messages):
+        msg = messages[i]
+        i += 1
+        if result_ids(msg):
+            continue  # the call it answers was never saved
+        out.append(msg)
+        content = msg["content"]
+        if msg["role"] != "assistant" or not isinstance(content, dict):
+            continue
+        found = {}
+        while i < len(messages) and result_ids(messages[i]):
+            found[result_ids(messages[i])[0]] = messages[i]
+            i += 1
+        for call in content.get("tool_calls") or []:
+            out.append(found.get(call["id"]) or {"role": "user", "content": [{
+                "type": "tool_result", "tool_use_id": call["id"],
+                "content": "(interrupted: the result was not saved)"}]})
+    return out
