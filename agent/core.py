@@ -22,6 +22,7 @@ from agent.untrusted import SYSTEM_RULE as UNTRUSTED_RULE, is_untrusted, source_
 from agent.verify import detect_commands, detect_lint_commands, failure_message, needs_verification
 from agent.planner import Planner, StepStatus, AnalysisResult
 from llm.client import LLMClient
+from llm.costs import METER, BudgetExceeded
 from settings import load_settings
 from tools.base import FileChange
 from tools.code_mode import RunToolScriptTool
@@ -78,6 +79,7 @@ class Agent:
         self.on_iteration = None  # callback after each model step (background jobs)
         self._turn_failures: list[str] = []
         self._gave_up = False
+        self.budget_stop: str | None = None  # why the last request stopped early, if a budget ran out
         self.hooks = HookRunner(ui)
         self.claims: FileClaims | None = None  # set while sub-agents are running
         self._turn_edits: set[str] = set()     # files edited this turn (hooks)
@@ -124,6 +126,13 @@ class Agent:
         Top-level entry point from main.py. Routes between clarification,
         plan confirmation, and normal execution.
         """
+        try:
+            with METER.task():  # planning counts toward the request's budget too
+                self._handle_input(user_input)
+        except BudgetExceeded as e:
+            self._stop_for_budget(e)
+
+    def _handle_input(self, user_input: str):
         if self.waiting_for_clarification:
             # User is answering a clarification question: combine it with the
             # original request so neither the planner nor the agent loses it.
@@ -252,8 +261,28 @@ class Agent:
                               gen_ai__agent__name="deimos",
                               gen_ai__conversation__id=conversation if isinstance(conversation, str) else None,
                               gen_ai__request__model=getattr(self.llm, "model", None),
-                              deimos__request=user_input[:300]):
-            return self._run(user_input)
+                              deimos__request=user_input[:300]) as span:
+            self.budget_stop = None
+            with METER.task():
+                start = time.time()
+                try:
+                    return self._run(user_input)
+                except BudgetExceeded as e:
+                    self._stop_for_budget(e)
+                    self.ui.turn_end({"seconds": time.time() - start, "cost": METER.progress("task")})
+                finally:
+                    if METER.task_totals.calls:
+                        span.set(deimos__cost_usd=round(METER.task_totals.cost, 6))
+
+    def _stop_for_budget(self, reason: BudgetExceeded):
+        """End the request cleanly: files stay as they are and the conversation can continue."""
+        self.budget_stop = str(reason)
+        message = f"Stopped: {reason}. Changes made so far are kept (/undo reverts them)."
+        if self._unverified:
+            message += " They have not been checked."
+        self.ui.error(message + " Raise the limit with /budget, then say \"continue\".")
+        if self.ctx.messages and self.ctx.messages[-1]["role"] == "user":
+            self.ctx.add_assistant("(Stopped here because the spending limit was reached. The work isn't finished.)")
 
     def _run(self, user_input: str):
         start_time = time.time()
@@ -281,6 +310,7 @@ class Agent:
             self._compact_if_needed()
             self.ui.thinking()
             response = self._stream_or_complete()
+            warning = METER.warning()
 
             raw_content = response["raw_content"]
             text = response["text"] or ""
@@ -290,6 +320,8 @@ class Agent:
                 self.ui.stream_end()
             elif text:
                 self.ui.agent_response(text)
+            if warning:
+                self.ui.info(warning)
 
             # --- Dashboard Real-time Push ---
             try:
@@ -341,6 +373,7 @@ class Agent:
                     "input_tokens": self.llm.total_input_tokens - start_in,
                     "output_tokens": self.llm.total_output_tokens - start_out,
                     "seconds": time.time() - start_time,
+                    "cost": METER.progress("task") if METER.task_totals.calls else None,
                 })
                 return
 
@@ -699,6 +732,8 @@ class Agent:
             if stream_started:
                 self._streamed = True
             return response
+        except BudgetExceeded:
+            raise
         except Exception:
             # Network/API hiccup — retry once before giving up to the caller.
             try:
@@ -709,6 +744,8 @@ class Agent:
                 if stream_started:
                     self._streamed = True
                 return response
+            except BudgetExceeded:
+                raise
             except Exception:
                 return self.llm.complete(
                     system=self.ctx.system_prompt, messages=self.ctx.messages,
