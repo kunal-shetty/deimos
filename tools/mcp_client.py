@@ -70,6 +70,15 @@ def tool_name(server: str, tool: str) -> str:
     return f"mcp__{safe(server)}__{safe(tool)}"[:64]
 
 
+def _field(obj, name: str, default=None):
+    """Read an SDK model field: snake_case in mcp 2.x, camelCase in 1.x."""
+    head, *rest = name.split("_")
+    value = getattr(obj, name, None)
+    if value is None:
+        value = getattr(obj, head + "".join(w.title() for w in rest), None)
+    return default if value is None else value
+
+
 def _result_text(result) -> str:
     parts = []
     for item in getattr(result, "content", None) or []:
@@ -80,14 +89,14 @@ def _result_text(result) -> str:
             res = getattr(item, "resource", None)
             parts.append(getattr(res, "text", None) or f"[resource {getattr(res, 'uri', '')}]")
         elif kind == "image":
-            parts.append(f"[image {getattr(item, 'mimeType', '')}]")
+            parts.append(f"[image {_field(item, 'mime_type', '')}]")
         else:
             parts.append(f"[{kind}]")
-    structured = getattr(result, "structuredContent", None)
+    structured = _field(result, "structured_content")
     if structured and not parts:
         parts.append(json.dumps(structured, indent=2)[:8000])
     text = "\n".join(parts) or "(no content)"
-    return f"Error: {text}" if getattr(result, "isError", False) else text
+    return f"Error: {text}" if _field(result, "is_error", False) else text
 
 
 class _Connection:
@@ -113,9 +122,12 @@ class _Connection:
                                                    env=env, cwd=cfg.get("cwd"))
                     read, write = await stack.enter_async_context(stdio_client(params))
                 else:
-                    from mcp.client.streamable_http import streamablehttp_client
-                    read, write, _ = await stack.enter_async_context(
-                        streamablehttp_client(cfg["url"], headers=cfg.get("headers") or None))
+                    from mcp.client.streamable_http import create_mcp_http_client, streamable_http_client
+                    http = await stack.enter_async_context(
+                        create_mcp_http_client(headers=cfg.get("headers") or None))
+                    # mcp 1.x also yields a session-id callback
+                    read, write, *_ = await stack.enter_async_context(
+                        streamable_http_client(cfg["url"], http_client=http))
                 self.session = await stack.enter_async_context(ClientSession(read, write))
                 await self.session.initialize()
                 self.tools = (await self.session.list_tools()).tools
@@ -181,10 +193,10 @@ class MCPTool(BaseTool):
         self.manager, self.server, self.remote_name = manager, server, tool.name
         self._name = tool_name(server, tool.name)
         self._description = f"[MCP server: {server}] " + (tool.description or tool.name)
-        schema = tool.inputSchema or {"type": "object", "properties": {}}
+        schema = _field(tool, "input_schema") or {"type": "object", "properties": {}}
         self._schema = schema if schema.get("type") == "object" else {"type": "object", "properties": {}}
         hints = getattr(tool, "annotations", None)
-        self.kind = "read" if getattr(hints, "readOnlyHint", False) else "exec"
+        self.kind = "read" if _field(hints, "read_only_hint", False) else "exec"
 
     @property
     def name(self) -> str:
