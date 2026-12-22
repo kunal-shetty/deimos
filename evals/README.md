@@ -7,7 +7,7 @@ different questions, so it has two modes.
 | Mode | Who drives the agent | What it tells you | Needs |
 |---|---|---|---|
 | `scripted` | A fake LLM replaying a fixed script | Did the agent's own machinery break? (tool dispatch, permissions, self-healing, verification, undo, truncation) | nothing, ~1 second, no network |
-| `live` | The real model (Groq) | Does the model plus the prompt actually solve the tasks? | `GROQ_API_KEY` |
+| `live` | The real model of your configured provider | Does the model plus the prompt actually solve the tasks? | that provider's API key |
 
 Scripted runs are deterministic, so a red task means a code regression and
 they are safe to run in CI. Live runs are the benchmark: run one before and
@@ -19,9 +19,22 @@ after a prompt, tool-description or model change and compare.
 python -m evals list
 python -m evals run                         # scripted suite, exits 1 on any failure
 python -m evals run --task verify_gate_catches_bad_fix -v
-python -m evals run --mode live --model openai/gpt-oss-20b --json out.json
+python -m evals run --mode live --task swe_retry_backoff          # one live task, to check the setup
+python -m evals run --mode live --repeat 3 --json out.json        # pass rate per task over 3 runs
+python -m evals run --mode live --price-in 0.33 --price-out 0.71  # also report the cost (USD per million tokens)
+python -m evals compare before.json after.json
 python -m evals serve                       # dashboard + API on http://127.0.0.1:8421
 ```
+
+A live run covers the live-only tasks (including the SWE-style ones); the
+scripted tasks check reactions to particular model mistakes, so run those live
+only by naming them with `--task`. Reported tokens include the judge and the
+command safety checks. `--json` is rewritten after every task, so an
+interrupted run keeps its results. If the provider refuses the key, the model
+or the quota, the run stops at once with exit code 2.
+
+In live mode the model's commands run on this machine, in a temp directory but
+not in a sandbox, with only the permission checks in between.
 
 The dashboard starts runs, shows per-task checks, a step-by-step trace (every
 model call with tokens and latency, every tool call with its result, every
@@ -34,8 +47,8 @@ regressions stand out.
 2. The agent runs there with `NullMemory`, a recording UI and a fixed answer
    for permission prompts (`approve`). `~/.deimos` is replaced by an empty
    directory so personal settings or instructions can't leak into results.
-3. The safety and "does this change need tests" deciders are stubbed so
-   nothing calls the network to decide those.
+3. Changes are always verified. The command safety check is stubbed in scripted
+   runs, so nothing calls the network; live runs ask the provider's fast model.
 4. The checks run against the sandbox and the trace. The temp directory is
    deleted.
 
