@@ -1,10 +1,10 @@
 """
 Runs eval tasks against the real Deimos Agent in an isolated sandbox.
 
-Each task gets a fresh temp directory (its "project"), a private HOME-style
-settings directory so a developer's ~/.deimos config can't leak in, and
-stubbed safety/verification deciders so no network call is needed to decide
-whether a command is dangerous or a change needs testing.
+Each task gets a fresh temp directory (its "project") and a private HOME-style
+settings directory so a developer's ~/.deimos config can't leak in. Changes
+are always verified. Scripted runs stub the command safety check so they need
+no network; live runs ask the provider's fast model, as Deimos itself does.
 
 The agent works relative to the process working directory, so runs are
 serialised behind a lock and chdir into the sandbox.
@@ -15,15 +15,17 @@ from __future__ import annotations
 import difflib
 import os
 import shutil
+import sys
 import tempfile
 import threading
 import time
 import traceback
 from contextlib import ExitStack
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
-from evals.checks import RunContext, evaluate
+from evals.checks import LiveAccessError, RunContext, access_error, evaluate
 from evals.recording import RecordingUI, Trace, TracingLLM
 from evals.scripted_llm import ScriptedLLM
 from evals.tasks import SUITE, Task
@@ -86,7 +88,7 @@ def _write_files(root: Path, files: dict[str, str]):
     for rel, content in files.items():
         path = root / rel
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(content, encoding="utf-8")
+        path.write_text(content, encoding="utf-8", newline="\n")
 
 
 def make_llm(task: Task, mode: str, model: str | None):
@@ -102,6 +104,21 @@ def make_judge(mode: str, judge_model: str | None):
         return None
     from llm.providers import create_client
     return create_client(model=judge_model)
+
+
+def make_safety_llm(mode: str):
+    """The fast model that rates how dangerous a command is: live runs only."""
+    if mode != "live":
+        return None
+    from llm.providers import create_client
+    return create_client(fast=True)
+
+
+def live_key_name() -> str:
+    """The environment variable live runs need."""
+    from config import LLM_PROVIDER
+    from llm.providers import get_provider
+    return get_provider(LLM_PROVIDER).key_env
 
 
 def live_available() -> bool:
@@ -120,7 +137,7 @@ def run_task(task: Task, mode: str = "scripted", model: str | None = None, keep_
     if mode == "scripted" and not task.scripted:
         return {**base, "status": "skipped", "error": "live-only task (no script)"}
     if mode == "live" and not live_available():
-        return {**base, "status": "skipped", "error": "GROQ_API_KEY is not set"}
+        return {**base, "status": "skipped", "error": f"{live_key_name()} is not set"}
 
     with _RUN_LOCK:
         return _run_locked(task, mode, model, keep_workdir, base, judge_model)
@@ -135,6 +152,7 @@ def _run_locked(task: Task, mode: str, model: str | None, keep_workdir: bool, ba
     from agent.core import Agent
     from agent.hooks import HookRunner
     from agent.permissions import Permissions
+    from llm.decide import GroqDecider
     from memory.null import NullMemory
     from tools.registry import ToolRegistry
 
@@ -153,7 +171,7 @@ def _run_locked(task: Task, mode: str, model: str | None, keep_workdir: bool, ba
     tool_calls: list[dict] = []
     result = {**base, "workdir": str(project) if keep_workdir else None}
     started = time.perf_counter()
-    inner = None
+    inner = judge = safety = None
     final_text = ""
     status, error = "error", None
 
@@ -162,10 +180,14 @@ def _run_locked(task: Task, mode: str, model: str | None, keep_workdir: bool, ba
             stack.enter_context(patch.object(settings_mod, "LOCAL_DIR", home))
             stack.enter_context(patch.object(instructions, "LOCAL_DIR", home))
             stack.enter_context(patch("agent.verify.get_decider", lambda: _stub_decider(1.0)))
-            stack.enter_context(patch.object(core.requests, "post", lambda *a, **k: None))
+            # The dashboard push. Replace the name in core, not requests.post itself: the LLM client uses that
+            stack.enter_context(patch.object(core, "requests", SimpleNamespace(post=lambda *a, **k: None)))
             # Scripted edits land within the same second at the same size, which makes
             # Python reuse a stale .pyc (mtime has 1s resolution). Never write bytecode.
-            stack.enter_context(patch.dict(os.environ, {"PYTHONDONTWRITEBYTECODE": "1"}))
+            # `python` in the agent's commands must be this interpreter, which has pytest.
+            stack.enter_context(patch.dict(os.environ, {
+                "PYTHONDONTWRITEBYTECODE": "1",
+                "PATH": os.path.dirname(sys.executable) + os.pathsep + os.environ.get("PATH", "")}))
             if task.max_iterations:
                 stack.enter_context(patch.object(core, "MAX_ITERATIONS", task.max_iterations))
             settings_mod.reload_settings()
@@ -173,10 +195,12 @@ def _run_locked(task: Task, mode: str, model: str | None, keep_workdir: bool, ba
 
             inner = make_llm(task, mode, model)
             llm = TracingLLM(inner, trace)
+            safety = make_safety_llm(mode)
+            decider = GroqDecider(safety) if safety else _stub_decider(0.0)
             agent = Agent(
                 ui=ui, llm=llm, tools=ToolRegistry(), system_prompt=_system_prompt(),
                 memory=NullMemory(), plan_mode=False,
-                permissions=Permissions(ui, mode=task.permission_mode, decider=_stub_decider(0.0)),
+                permissions=Permissions(ui, mode=task.permission_mode, decider=decider),
             )
             agent.checkpoints = CheckpointStore(cwd=str(project))
             agent.hooks = HookRunner(ui, cwd=str(project), trust_file=home / "trusted_projects.json")
@@ -206,6 +230,8 @@ def _run_locked(task: Task, mode: str, model: str | None, keep_workdir: bool, ba
                 status = "ran"
             except Exception as e:  # the agent crashed: that is a result, not a harness failure
                 error = f"{type(e).__name__}: {e}"
+                if mode == "live":
+                    result["access_error"] = access_error(e, inner)
                 trace.add("crash", message=error, traceback=traceback.format_exc()[-2000:])
 
             assistant = trace.of("assistant")
@@ -215,7 +241,8 @@ def _run_locked(task: Task, mode: str, model: str | None, keep_workdir: bool, ba
 
             changed = _changed_files(initial, _snapshot(project))
             _write_files(project, task.hidden_files)  # SWE-style tests the agent never saw
-            judge = make_judge(mode, judge_model) if any(c["type"] == "llm_judge" for c in task.checks) else None
+            if status == "ran" and any(c["type"] == "llm_judge" for c in task.checks):
+                judge = make_judge(mode, judge_model)
             ctx = RunContext(
                 workdir=project, trace=trace, initial_files=initial, final_text=final_text,
                 script_exhausted=bool(getattr(inner, "exhausted", False)), tool_calls=tool_calls,
@@ -229,7 +256,9 @@ def _run_locked(task: Task, mode: str, model: str | None, keep_workdir: bool, ba
                 checks = checks or []
             result.update(checks=[c.to_dict() for c in checks], changed_files=changed)
     except Exception as e:  # harness failure (setup, imports)
-        error = f"{type(e).__name__}: {e}"
+        status, error = "error", f"{type(e).__name__}: {e}"
+        if isinstance(e, LiveAccessError):
+            result["access_error"] = str(e)
         trace.add("harness_error", message=error, traceback=traceback.format_exc()[-2000:])
     finally:
         os.chdir(original_cwd)
@@ -239,14 +268,21 @@ def _run_locked(task: Task, mode: str, model: str | None, keep_workdir: bool, ba
 
     llm_events = [e for e in trace.of("llm") if e["kind"] != "json"]
     turns = trace.of("turn_end")
+
+    def used(kind: str, *clients) -> int:
+        return sum(getattr(c, f"total_{kind}_tokens", 0) for c in clients if c is not None)
     result.update(
-        status=status, error=error, final_text=final_text, trace=trace.events,
+        status=status, error=error, model=getattr(inner, "model", None), final_text=final_text,
+        trace=trace.events,
         tool_calls=[{**c, "result": _clip(c["result"])} for c in tool_calls],
         metrics={
             "duration_s": round(time.perf_counter() - started, 3),
             "llm_calls": len(llm_events),
-            "input_tokens": getattr(inner, "total_input_tokens", 0) if inner else 0,
-            "output_tokens": getattr(inner, "total_output_tokens", 0) if inner else 0,
+            # Everything the run used; side_tokens is the part spent on the judge and safety checks
+            "input_tokens": used("input", inner, judge, safety),
+            "output_tokens": used("output", inner, judge, safety),
+            "cached_tokens": used("cached", inner, judge, safety),
+            "side_tokens": used("input", judge, safety) + used("output", judge, safety),
             "tool_calls": len(tool_calls),
             "tool_errors": sum(1 for c in tool_calls if not c["ok"]),
             "iterations": turns[-1]["stats"].get("turns") if turns else None,
@@ -254,6 +290,30 @@ def _run_locked(task: Task, mode: str, model: str | None, keep_workdir: bool, ba
         },
     )
     return result
+
+
+def pass_rates(results: list[dict]) -> dict[str, dict]:
+    """Per task: how many of its runs passed."""
+    tasks: dict[str, dict] = {}
+    for r in results:
+        if r["status"] != "skipped":
+            t = tasks.setdefault(r.get("task_id") or "?", {"ran": 0, "passed": 0})
+            t["ran"] += 1
+            t["passed"] += r["status"] == "passed"
+    return tasks
+
+
+def cost_usd(summary: dict, price_in: float, price_out: float) -> float:
+    """At these prices per million tokens, before any discount for cached input."""
+    return round((summary["input_tokens"] * price_in + summary["output_tokens"] * price_out) / 1_000_000, 4)
+
+
+def default_tasks(mode: str) -> list[Task]:
+    """
+    Live runs leave out the scripted tasks: those check that the machinery
+    handles a particular model mistake, which a real model won't make on cue.
+    """
+    return [t for t in SUITE if mode != "live" or not t.scripted]
 
 
 def summarize(results: list[dict]) -> dict:
@@ -275,6 +335,7 @@ def summarize(results: list[dict]) -> dict:
         "errors": sum(1 for r in ran if r["status"] == "error"),
         "skipped": len(results) - len(ran),
         "pass_rate": round(len(passed) / len(ran), 3) if ran else None,
+        "by_task": pass_rates(ran),
         "input_tokens": sum(r["metrics"].get("input_tokens", 0) for r in ran),
         "output_tokens": sum(r["metrics"].get("output_tokens", 0) for r in ran),
         "duration_s": round(sum(r["metrics"].get("duration_s", 0) for r in ran), 2),
@@ -282,12 +343,19 @@ def summarize(results: list[dict]) -> dict:
 
 
 def run_suite(task_ids: list[str] | None = None, mode: str = "scripted", model: str | None = None,
-              on_result=None, judge_model: str | None = None) -> list[dict]:
-    tasks = [t for t in SUITE if not task_ids or t.id in task_ids]
+              on_result=None, judge_model: str | None = None, repeat: int = 1) -> list[dict]:
+    """
+    Run each task `repeat` times. Raises LiveAccessError, after reporting the
+    result, when the provider refuses the key, model or quota.
+    """
+    tasks = [t for t in SUITE if t.id in task_ids] if task_ids else default_tasks(mode)
     results = []
-    for task in tasks:
-        result = run_task(task, mode=mode, model=model, judge_model=judge_model)
-        results.append(result)
-        if on_result:
-            on_result(result)
+    for attempt in range(1, repeat + 1):
+        for task in tasks:
+            result = {**run_task(task, mode=mode, model=model, judge_model=judge_model), "attempt": attempt}
+            results.append(result)
+            if on_result:
+                on_result(result)
+            if result.get("access_error"):
+                raise LiveAccessError(result["access_error"])
     return results
