@@ -13,6 +13,7 @@ serialised behind a lock and chdir into the sandbox.
 from __future__ import annotations
 
 import difflib
+import json
 import os
 import shutil
 import sys
@@ -29,6 +30,7 @@ from evals.checks import LiveAccessError, RunContext, access_error, evaluate
 from evals.recording import RecordingUI, Trace, TracingLLM
 from evals.scripted_llm import ScriptedLLM
 from evals.tasks import SUITE, Task
+from llm.costs import METER
 
 _RUN_LOCK = threading.Lock()
 _IGNORED_DIRS = {".deimos", "__pycache__", ".pytest_cache", ".git"}
@@ -162,7 +164,10 @@ def _run_locked(task: Task, mode: str, model: str | None, keep_workdir: bool, ba
     project.mkdir()
     home.mkdir()
     # Each run starts with no learned procedures, and doesn't learn any: runs stay independent
-    (home / "settings.json").write_text('{"memory": {"procedural": false}}', encoding="utf-8")
+    # (the user's own spending limits and model prices still apply)
+    budget = settings_mod.load_layers()[0].get("budget")
+    (home / "settings.json").write_text(json.dumps(
+        {"memory": {"procedural": False}, "budget": budget if isinstance(budget, dict) else {}}), encoding="utf-8")
     _write_files(project, task.files)
     initial = _snapshot(project)
 
@@ -171,6 +176,7 @@ def _run_locked(task: Task, mode: str, model: str | None, keep_workdir: bool, ba
     tool_calls: list[dict] = []
     result = {**base, "workdir": str(project) if keep_workdir else None}
     started = time.perf_counter()
+    cost_before, unpriced_before = METER.session.cost, METER.session.unpriced
     inner = judge = safety = None
     final_text = ""
     status, error = "error", None
@@ -227,7 +233,10 @@ def _run_locked(task: Task, mode: str, model: str | None, keep_workdir: bool, ba
                 for action in task.after:
                     if action == "undo":
                         agent.undo_last_turn()
-                status = "ran"
+                if agent.budget_stop:  # not the agent's failure: it was cut off
+                    error = result["access_error"] = agent.budget_stop
+                else:
+                    status = "ran"
             except Exception as e:  # the agent crashed: that is a result, not a harness failure
                 error = f"{type(e).__name__}: {e}"
                 if mode == "live":
@@ -283,6 +292,9 @@ def _run_locked(task: Task, mode: str, model: str | None, keep_workdir: bool, ba
             "output_tokens": used("output", inner, judge, safety),
             "cached_tokens": used("cached", inner, judge, safety),
             "side_tokens": used("input", judge, safety) + used("output", judge, safety),
+            # From llm/costs.py; None when a model's price isn't known
+            "cost_usd": None if METER.session.unpriced > unpriced_before
+            else round(METER.session.cost - cost_before, 6),
             "tool_calls": len(tool_calls),
             "tool_errors": sum(1 for c in tool_calls if not c["ok"]),
             "iterations": turns[-1]["stats"].get("turns") if turns else None,
@@ -301,11 +313,6 @@ def pass_rates(results: list[dict]) -> dict[str, dict]:
             t["ran"] += 1
             t["passed"] += r["status"] == "passed"
     return tasks
-
-
-def cost_usd(summary: dict, price_in: float, price_out: float) -> float:
-    """At these prices per million tokens, before any discount for cached input."""
-    return round((summary["input_tokens"] * price_in + summary["output_tokens"] * price_out) / 1_000_000, 4)
 
 
 def default_tasks(mode: str) -> list[Task]:
@@ -338,16 +345,27 @@ def summarize(results: list[dict]) -> dict:
         "by_task": pass_rates(ran),
         "input_tokens": sum(r["metrics"].get("input_tokens", 0) for r in ran),
         "output_tokens": sum(r["metrics"].get("output_tokens", 0) for r in ran),
+        "cost_usd": None if any(r["metrics"].get("cost_usd", 0) is None for r in ran)
+        else round(sum(r["metrics"].get("cost_usd", 0) for r in ran), 6),
         "duration_s": round(sum(r["metrics"].get("duration_s", 0) for r in ran), 2),
     }
 
 
 def run_suite(task_ids: list[str] | None = None, mode: str = "scripted", model: str | None = None,
-              on_result=None, judge_model: str | None = None, repeat: int = 1) -> list[dict]:
+              on_result=None, judge_model: str | None = None, repeat: int = 1,
+              budget: float | None = None) -> list[dict]:
     """
     Run each task `repeat` times. Raises LiveAccessError, after reporting the
-    result, when the provider refuses the key, model or quota.
+    result, when the provider refuses the key, model or quota, or when the
+    whole run has cost `budget` dollars.
     """
+    if budget:
+        METER.set_limit("task", budget)
+        try:
+            with METER.task():  # each task's requests count toward this outer one
+                return run_suite(task_ids, mode, model, on_result, judge_model, repeat)
+        finally:
+            METER._overrides.pop("task", None)  # set_limit(None) would switch off the user's own limit
     tasks = [t for t in SUITE if t.id in task_ids] if task_ids else default_tasks(mode)
     results = []
     for attempt in range(1, repeat + 1):
