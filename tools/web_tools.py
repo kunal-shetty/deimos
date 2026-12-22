@@ -2,6 +2,8 @@ import requests
 from tools.base import BaseTool
 from config import TAVILY_API_KEY
 
+TIMEOUT_SECONDS = 60
+
 class WebSearchTool(BaseTool):
     kind = "read"
     """Search the web for LLM-optimized results using Tavily."""
@@ -46,7 +48,7 @@ class WebSearchTool(BaseTool):
         }
 
         try:
-            response = requests.post(url, json=payload)
+            response = requests.post(url, json=payload, timeout=TIMEOUT_SECONDS)
             response.raise_for_status()
             data = response.json()
 
@@ -102,7 +104,7 @@ class WebReadTool(BaseTool):
         }
 
         try:
-            response = requests.post(api_url, json=payload)
+            response = requests.post(api_url, json=payload, timeout=TIMEOUT_SECONDS)
             response.raise_for_status()
             data = response.json()
 
