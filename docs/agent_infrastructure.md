@@ -2,7 +2,8 @@
 
 This page covers the safety, autonomy, memory, protocol and observability layers. Each section
 names its code and settings. Settings go in `~/.deimos/settings.json` (user) or
-`<project>/.deimos/settings.json` (project). Project settings override user settings key by key.
+`<project>/.deimos/settings.json` (project). Project settings override user settings key by key. Background jobs and sub-agents
+work in git worktrees and use the project's settings there, including its budget and approved hooks.
 
 ## 1. Sandbox and safety
 
@@ -35,7 +36,10 @@ The policy is set before the agent runs, never by the agent:
 
 - `egress: []` blocks the network entirely. If `egress` is left out, the default allowlist is
   used: PyPI, npm, GitHub, crates.io and the Go proxy.
-- Only the env vars named in `secrets` enter the sandbox.
+- Only the env vars named in `secrets` enter the sandbox. `.env` files read as empty in Docker and
+  aren't uploaded to E2B, so an app that needs a value from `.env` needs its name in `secrets`.
+- In Docker, `.git` is read-only and `.deimos` is hidden, because hooks and settings in them run on
+  your machine. `git commit` therefore fails inside the sandbox; Deimos commits outside it.
 - Guardrails stop the agent from editing `.deimos/*.json`, so it can't widen its own policy.
 
 ### Egress proxy (`sandbox/egress.py`)
