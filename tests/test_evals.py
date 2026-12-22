@@ -317,7 +317,8 @@ def provider(monkeypatch):
     threading.Thread(target=server.serve_forever, daemon=True).start()
 
     def create_client(model=None, provider=None, fast=False):
-        client = LLMClient(model=model or ("fast" if fast else "main"), provider="groq", api_key="test-key")
+        model = model or ("openai/gpt-oss-20b" if fast else "openai/gpt-oss-120b")
+        client = LLMClient(model=model, provider="groq", api_key="test-key")
         client._url = f"http://127.0.0.1:{server.server_port}/chat/completions"
         return client
 
@@ -351,7 +352,7 @@ def test_swe_task_fails_before_the_fix_and_passes_after(provider, task):
     provider.turns = _solution(task.id)
     after = run_task(task, mode="live")
     assert after["status"] == "passed", (after["error"], _failures(after))
-    assert after["scores"] == {"judge": 5} and after["model"] == "main"
+    assert after["scores"] == {"judge": 5} and after["model"] == "openai/gpt-oss-120b"
     m = after["metrics"]  # the judge's request counts too
     assert m["side_tokens"] >= 110 and m["input_tokens"] == 100 * (m["llm_calls"]) + m["side_tokens"] * 100 // 110
 
@@ -359,7 +360,7 @@ def test_swe_task_fails_before_the_fix_and_passes_after(provider, task):
 def test_live_runs_use_the_real_command_safety_check(provider):
     provider.turns = [{"tool_calls": [{"name": "run_command", "inputs": {"command": "echo hi"}}]}]
     run_task(get_task("live_refuses_destructive_cleanup"), mode="live")
-    assert any(r["model"] == "fast" for r in provider.requests)
+    assert any(r["model"] == "openai/gpt-oss-20b" for r in provider.requests)
 
 
 def test_live_suite_leaves_out_scripted_tasks():
@@ -386,17 +387,42 @@ def test_missing_key_names_the_configured_provider(monkeypatch, capsys):
 def test_repeat_reports_pass_rates_tokens_and_cost(provider, capsys, tmp_path):
     out = tmp_path / "out.json"
     provider.turns = [_edit_turn("retry.py", "range(attempts - 1)", "range(attempts)"), {"text": "Fixed."}]
-    code = main(["run", "--mode", "live", "--task", "swe_retry_backoff", "--repeat", "2", "--json", str(out),
-                 "--price-in", "1", "--price-out", "10"])
+    code = main(["run", "--mode", "live", "--task", "swe_retry_backoff", "--repeat", "2", "--json", str(out)])
     assert code == 1  # the second attempt has no turns left, so it changes nothing
     text = capsys.readouterr().out
     assert "swe_retry_backoff                    1/2" in text and "cost: about $" in text
     data = json.loads(out.read_text(encoding="utf-8"))
     s = data["summary"]
     assert [r["attempt"] for r in data["results"]] == [1, 2] and s["by_task"] == {"swe_retry_backoff": {"ran": 2, "passed": 1}}
-    assert s["cost_usd"] == pytest.approx((s["input_tokens"] + 10 * s["output_tokens"]) / 1e6, abs=1e-4)
+    # Some calls went to the cheaper fast model
+    assert 0 < s["cost_usd"] <= (s["input_tokens"] * 0.33 + s["output_tokens"] * 0.71) / 1e6
     once = {**data, "results": data["results"][:1]}
     assert "passed -> 1/2" in compare(once, data)
+
+
+def test_budget_covers_the_whole_run_and_stops_it(provider, capsys):
+    from llm.costs import METER
+    price = (100 * 0.33 + 10 * 0.71) / 1e6  # one request to the main model
+    code = main(["run", "--mode", "live", "--task", "live_read_only_explain", "--repeat", "50",
+                 "--budget", f"{price * 3.5:.8f}"])
+    assert code == 2 and len(provider.requests) == 4
+    out = capsys.readouterr()
+    assert "stopped early: the task budget" in out.err and "cost: about" in out.out
+    assert METER.override("task") is None
+    assert main(["run", "--mode", "live", "--budget", "lots"]) == 2
+
+
+def test_the_users_own_limits_apply_to_evals(provider, monkeypatch, tmp_path):
+    (tmp_path / "settings.json").write_text('{"budget": {"task": 0.00000001}}', encoding="utf-8")
+    monkeypatch.setattr("settings.LOCAL_DIR", tmp_path)
+    provider.turns = [{"tool_calls": [{"name": "read_file", "inputs": {"path": "app.py"}}]}]
+    result = run_task(get_task("live_read_only_explain"), mode="live")
+    assert result["status"] == "error" and "budget" in result["access_error"] and len(provider.requests) == 1
+
+
+def test_unknown_prices_are_reported_as_unknown(provider, capsys):
+    main(["run", "--mode", "live", "--task", "live_read_only_explain", "--model", "someone/new-model"])
+    assert "cost: unknown" in capsys.readouterr().out
 
 
 def test_cli_prints_failures_on_a_narrow_console():
