@@ -27,7 +27,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-from agent.guardrails import Guardrails
+from agent.guardrails import Guardrails, command_variants
 from llm.decide import DecisionError, get_decider
 from tools.run_command import is_dangerous
 
@@ -48,7 +48,17 @@ DANGER_QUESTION = (
 DANGER_THRESHOLD = 0.6
 
 # Shell syntax that chains or redirects commands: no "always allow" for these
-_COMPOUND_RE = re.compile(r"&&|\|\||[;|<>`]|\$\(")
+_COMPOUND_RE = re.compile(r"[;|&<>`\r\n]|\$\(")
+
+# Destructive commands the patterns in tools/run_command.py don't cover, mostly Windows ones
+_DESTRUCTIVE_RE = re.compile(
+    r"\brm\b(?=[^;&|\n]*\s(-\w*r|--recursive))(?=[^;&|\n]*\s(-\w*f|--force))"
+    r"|\b(rd|rmdir|del|erase)\b[^&|\n]*/s\b"
+    r"|\b(Remove-Item|ri|rm|rd|del)\b[^;|\n]*\s-rec\w*"
+    r"|\bRemove-Item\b[^;|\n]*\s-r\b"
+    r"|\bfind\b[^;&|\n]*\s-delete\b"
+    r"|\bformat(\.com)?\s+[a-z]:|\bdiskpart\b|\breg(\.exe)?\s+delete\b|\bvssadmin\b.*\bdelete\b"
+    r"|\brobocopy\b[^;&|\n]*\s/(mir|purge)\b", re.IGNORECASE)
 
 
 @dataclass
@@ -111,8 +121,8 @@ class Permissions:
             # Isolated and snapshotted: the agent may break things inside it freely
             if self.mode in ("auto-edit", "auto"):
                 return Verdict(True)
-        elif tool.name in ("run_command", "sandbox_run"):
-            command = inputs.get("command", "")
+        elif tool.name in ("run_command", "sandbox_run", "run_tool_script"):
+            command = inputs.get("command") or inputs.get("code") or ""
             dangerous, reason = self.command_danger(command)
             if dangerous:
                 return self._ask(ui, tool, inputs, change, danger=True, reason=reason, grant=None)
@@ -134,7 +144,7 @@ class Permissions:
         if command in self._danger_cache:
             return self._danger_cache[command]
         result: tuple[bool, str | None] = (False, None)
-        if is_dangerous(command):
+        if any(is_dangerous(c) or _DESTRUCTIVE_RE.search(c) for c in command_variants(command)):
             result = (True, "matches a known destructive pattern")
         else:
             try:
@@ -163,6 +173,8 @@ class Permissions:
         if not command or _COMPOUND_RE.search(command):
             return None
         program = command.split()[0]
+        if "=" in program:  # VAR=x prog: the grant would cover any program
+            return None
         if tool.name in ("sandbox_shell", "sandbox_run"):
             return (f"{tool.name}:{program}", f"sandboxed `{program}` commands")
         return (f"cmd:{program}", f"`{program}` commands")
