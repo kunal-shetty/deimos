@@ -12,6 +12,7 @@ left global if no specific project applies).
 
 from llm.client import fast_llm, parse_json_text
 from llm.decide import DecisionError, get_decider
+from memory.redact import clean_fact
 from memory.supabase_client import get_client
 from memory.episodic import _messages_to_transcript
 
@@ -104,7 +105,7 @@ class ProjectMemory:
         for fact in facts:
             self._merge_fact(
                 fact["project_name"], fact["key"], fact["value"],
-                fact.get("confidence", 0.75),
+                fact["confidence"],
             )
 
     # ── Internal ──────────────────────────────────────────────────────────────
@@ -118,8 +119,8 @@ class ProjectMemory:
         if not isinstance(facts, list):
             return []
         return [
-            f for f in facts
-            if isinstance(f, dict) and "project_name" in f and "key" in f and "value" in f
+            {**c, "project_name": str(c["project_name"]).strip()} for f in facts
+            if isinstance(f, dict) and str(f.get("project_name") or "").strip() and (c := clean_fact(f))
         ]
 
     def _merge_fact(self, project_name: str, key: str, value: str, confidence: float):
