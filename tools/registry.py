@@ -182,7 +182,7 @@ def _save_full_output(tool_name: str, result: str, cwd: str | None) -> str | Non
         ns = time.time_ns()
         stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime(ns // 1_000_000_000)) + f"-{ns % 1_000_000_000:09d}"
         path = os.path.join(out_dir, f"{stamp}-{safe}.txt")
-        with open(path, "w", encoding="utf-8") as f:
+        with open(path, "w", encoding="utf-8", errors="replace") as f:
             f.write(result)
         _prune(out_dir)
         return os.path.relpath(path, cwd or os.getcwd())
