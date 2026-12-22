@@ -22,6 +22,7 @@ from agent.test_quality import analyze_file, analyze_js, analyze_python
 from agent.untrusted import suspicious, wrap
 from agent.worktree import Worktree, WorktreeError
 from llm.client import LLMClient
+from llm.costs import METER, BudgetExceeded
 from tests.test_phase4 import _agent, _reply, _script, _scripted_llm, _tool_call, home  # noqa: F401
 
 PY = f'"{sys.executable}"'
@@ -487,6 +488,54 @@ def test_retry_after_dates_and_very_long_waits():
         _client().complete("s", [{"role": "user", "content": "x"}], [])
     sleep.assert_not_called()
     assert post.call_count == 1
+
+
+@pytest.fixture
+def meter():
+    METER.__init__()
+    yield METER
+    METER.__init__()
+
+
+USAGE = {"prompt_tokens": 10, "completion_tokens": 5}
+
+
+@pytest.mark.parametrize("lines", [
+    _sse(_delta(**_tc('{"path": "a', id="t1")), _delta("length"), {"choices": [], "usage": USAGE}),
+    _sse(_delta(**_tc("{bad}", id="t1")), _delta("tool_calls"), {"choices": [], "usage": USAGE}),
+    _sse({"choices": [], "usage": USAGE}, {"error": {"message": "overloaded"}}),
+    _sse(_delta(content="Hi"), {"choices": [], "usage": USAGE}, done=False),
+])
+def test_cut_off_and_broken_replies_are_counted_once(home, meter, lines):
+    try:
+        _call(_client(), _resp(lines=lines), stream=True)
+    except RuntimeError:
+        pass
+    assert (meter.session.calls, meter.session.models["m"].output_tokens) == (1, 5)
+
+
+def test_budget_is_checked_again_before_each_retry(home, meter):
+    def limited(*a, **k):
+        meter.record("openai", "gpt-5.4", output=1_000_000)  # a sub-agent spends the rest meanwhile
+        return _resp(status=503)
+
+    meter.set_limit("task", 1)
+    llm = LLMClient(model="gpt-5.4", provider="openai", api_key="k")
+    with patch("llm.client.requests.post", side_effect=limited) as post, patch("llm.client.time.sleep"), \
+            meter.task(), pytest.raises(BudgetExceeded):
+        llm.complete("s", [{"role": "user", "content": "x"}], [])
+    assert post.call_count == 1
+
+
+def test_budget_running_out_during_a_repair_leaves_calls_answered(home, meter):
+    llm = _scripted_llm(_tool_call("read_file", {"path": "missing"}, "c1"))
+    llm.complete_stream.side_effect = [_tool_call("read_file", {"path": "missing"}, "c1"), BudgetExceeded("used up")]
+    llm.complete_json.side_effect = BudgetExceeded("used up")
+    agent = _agent(llm)
+    agent.run("read it")
+    assert llm.complete_json.call_count == 1  # not retried
+    assert agent.budget_stop and _unanswered(agent.ctx.messages) == []
+    assert agent.ctx.messages[-1]["role"] == "assistant"
 
 
 # ── Claude client ────────────────────────────────────────────────────────────
