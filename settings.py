@@ -30,6 +30,8 @@ DEFAULTS = {
     "snapshots": {"enabled": True, "max_files": 20000},
     "tools": {"progressive": True},  # load rarely used tool schemas on demand
     "routing": {"enabled": False},   # cheap model for simple steps (llm/router.py)
+    # Spending limits in US dollars (llm/costs.py); a project file can lower yours, not raise them
+    "budget": {"task": None, "session": None, "prices": {}},
     "tracing": {"enabled": True},    # OpenTelemetry GenAI spans under .deimos/traces
     "untrusted": {"wrap": True},     # mark file/web content as data, not instructions
     "memory": {"procedural": True, "consolidate": True},  # learn how-tos; tidy memory between sessions
