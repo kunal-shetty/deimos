@@ -42,6 +42,39 @@ Deimos supports several in-session commands to manage your experience:
 - Start a session in a given mode with `deimos assemble --mode auto-edit`, or set
   `"permission_mode"` in `.deimos/settings.json`.
 
+### Cost and Budgets
+- `/budget`: Show what this session has cost, per model, and the current limits.
+- `/budget 0.50`: Stop any single request once it has cost $0.50.
+- `/budget session 5`: Stop once the whole session has cost $5.
+- `/budget off`: Remove both limits (`/budget task off` or `/budget session off` for one).
+
+These last until you quit. `deimos --budget 0.50` sets the request limit at startup, and
+`deimos bg "<task>" --budget 1` limits a background job. To keep limits, put them in settings:
+
+```json
+{ "budget": { "task": 0.50, "session": 5 } }
+```
+
+- The cost of the running request shows next to the spinner, and the session's in the footer.
+  You get a warning at 80% of a limit.
+- When a limit is reached, Deimos stops before the next model call. File changes are kept. Raise
+  the limit and say "continue" to go on. A background job is left uncommitted; continue it with
+  `deimos jobs resume <id> --budget 2`.
+- A model call already under way is never cut off, so the final cost can pass the limit by that
+  call, or by one call for each sub-agent running at the time.
+- Main model, fast model and sub-agent calls all count. The short model calls that save memory
+  when you quit are counted but never blocked.
+- A project's `.deimos/settings.json` can lower your limits but not raise them.
+
+Costs are estimates from the list prices in `llm/costs.py`; OpenRouter reports the real cost of
+each request. They leave out taxes, discounts and calls that were interrupted halfway. If a
+model's price isn't known, Deimos won't run it under a limit until you add the price, in dollars
+per million tokens, to `~/.deimos/settings.json`:
+
+```json
+{ "budget": { "prices": { "my-model": { "input": 1.0, "cached": 0.1, "output": 4.0 } } } }
+```
+
 ### Project Instructions
 - `/init [--force]`: Explore the project and write a `DEIMOS.md` with its commands, layout and conventions.
 - `/instructions`: List the `DEIMOS.md` files loaded into this session.
