@@ -46,7 +46,7 @@ create table if not exists jobs (
   id text primary key, task text not null, repo text not null, base text, branch text,
   worktree text, mode text default 'auto', open_pr integer default 0, status text not null,
   pid integer, messages text, result text, pr_url text, error text, attempts integer default 0,
-  created real, updated real
+  created real, updated real, budget real
 );
 create table if not exists job_events (
   job_id text not null, seq integer not null, time real, kind text, data text,
@@ -74,6 +74,7 @@ class Job:
     attempts: int
     created: float
     updated: float
+    budget: float | None = None  # US dollars per run; None -> the limit in settings
 
 
 class JobStore:
@@ -83,6 +84,8 @@ class JobStore:
         self._lock = threading.Lock()
         with self._connect() as db:
             db.executescript(SCHEMA)
+            if "budget" not in {row["name"] for row in db.execute("pragma table_info(jobs)")}:
+                db.execute("alter table jobs add column budget real")  # databases from before 0.3
 
     def _connect(self):
         db = sqlite3.connect(self.path, timeout=30)
@@ -90,13 +93,14 @@ class JobStore:
         db.row_factory = sqlite3.Row
         return db
 
-    def create(self, task: str, repo: str, base: str | None, mode: str = "auto", open_pr: bool = False) -> Job:
+    def create(self, task: str, repo: str, base: str | None, mode: str = "auto", open_pr: bool = False,
+               budget: float | None = None) -> Job:
         job_id = uuid.uuid4().hex[:8]
         now = time.time()
         with self._lock, self._connect() as db:
-            db.execute("insert into jobs (id, task, repo, base, branch, mode, open_pr, status, created, updated) "
-                       "values (?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?)",
-                       (job_id, task, repo, base, f"deimos/job-{job_id}", mode, int(open_pr), now, now))
+            db.execute("insert into jobs (id, task, repo, base, branch, mode, open_pr, status, created, updated, "
+                       "budget) values (?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?)",
+                       (job_id, task, repo, base, f"deimos/job-{job_id}", mode, int(open_pr), now, now, budget))
         return self.get(job_id)
 
     def get(self, job_id: str) -> Job | None:
@@ -168,13 +172,13 @@ def _alive(pid: int | None) -> bool:
 # ── submitting ───────────────────────────────────────────────────────────────
 
 def submit(task: str, open_pr: bool = False, mode: str = "auto", store: JobStore | None = None,
-           spawn: bool = True) -> Job:
+           spawn: bool = True, budget: float | None = None) -> Job:
     from agent.worktree import capture_tree, repo_root
     root = repo_root()
     if not root:
         raise RuntimeError("background jobs need a git repository with at least one commit")
     store = store or JobStore()
-    job = store.create(task, root, capture_tree(root), mode=mode, open_pr=open_pr)
+    job = store.create(task, root, capture_tree(root), mode=mode, open_pr=open_pr, budget=budget)
     if spawn:
         start_process(job.id)
     return job
@@ -267,8 +271,13 @@ def finish(job: Job, worktree: str) -> tuple[str | None, str | None]:
     return sha, proc.stdout.strip().splitlines()[-1] if proc.stdout.strip() else None
 
 
+class BudgetReached(Exception):
+    pass
+
+
 def run_job(job_id: str, store: JobStore | None = None, llm=None) -> Job:
     from agent.headless import HeadlessUI
+    from llm.costs import METER
     import settings as settings_mod
 
     store = store or JobStore()
@@ -292,7 +301,13 @@ def run_job(job_id: str, store: JobStore | None = None, llm=None) -> Job:
                 agent.ctx._messages.append(msg)
             prompt = RESUME_NOTE
             store.add_event(job.id, "resumed", {"messages": len(agent.ctx.messages)})
+        if job.budget:
+            METER.set_limit("task", job.budget)
         agent.run(prompt)
+        if agent.budget_stop:  # unfinished: don't commit it or open a PR; `jobs resume` continues it
+            store.update(job.id, messages=agent.ctx.messages)
+            raise BudgetReached(f"{agent.budget_stop}. The unfinished work is in {worktree}. "
+                                f"Continue with: deimos jobs resume {job.id} --budget <amount>")
         sha, pr = finish(job, worktree)
         store.update(job.id, status="done", result=ui.final_text, pr_url=pr, messages=agent.ctx.messages)
         store.add_event(job.id, "finished", {"commit": sha, "pr": pr})
@@ -349,7 +364,7 @@ def cli_show(job_id: str, store: JobStore | None = None) -> str:
     return "\n".join(out)
 
 
-def cli_resume(target: str, store: JobStore | None = None) -> str:
+def cli_resume(target: str, store: JobStore | None = None, budget: float | None = None) -> str:
     store = store or JobStore()
     jobs = [store.refresh(j) for j in store.list(200)] if target == "--all" else [store.get(target)]
     started = []
@@ -357,6 +372,8 @@ def cli_resume(target: str, store: JobStore | None = None) -> str:
         if job and job.status in ("interrupted", "queued") or (job and target != "--all" and job.status == "failed"):
             if job.status == "failed":
                 store.update(job.id, status="interrupted")
+            if budget:
+                store.update(job.id, budget=budget)
             start_process(job.id)
             started.append(job.id)
     return f"Resumed: {', '.join(started)}" if started else "Nothing to resume."
