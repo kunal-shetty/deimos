@@ -5,6 +5,19 @@ Notable changes to Deimos. This project follows
 
 ## Unreleased
 
+### Added
+
+- Cost budgets: live cost per request and per session, and dollar limits with `/budget`,
+  `--budget` or `"budget"` in settings
+
+### Fixed
+
+- MCP servers work with version 2 of the MCP SDK
+- The sign-in page starts without a reverse-DNS lookup, which could stall on macOS
+- Other websites can no longer read or inject into the local dashboard
+- Losing the memory database no longer interrupts the agent
+- Secrets are removed from text before it is saved to memory
+
 ## 0.2.0 - 2026-11-04
 
 First tagged release.
