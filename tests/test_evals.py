@@ -1,17 +1,25 @@
+import json
+import os
+import subprocess
+import sys
 import threading
 import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
 
+from evals.__main__ import compare, main
 from evals.app import compare_runs, create_app
 from evals.checks import RunContext, evaluate
 from evals.recording import Trace
-from evals.runner import run_suite, run_task, summarize
+from evals.runner import default_tasks, run_suite, run_task, summarize
 from evals.scripted_llm import ScriptedLLM
 from evals.store import RunStore
+from evals.swe_tasks import SWE_TASKS
 from evals.tasks import LIVE_ONLY, SCRIPTED, SUITE, get_task
+from llm.client import LLMClient
 
 
 def _failures(result):
@@ -244,3 +252,171 @@ def test_api_runs_the_real_agent_end_to_end(tmp_path):
     assert run["status"] == "done" and run["summary"]["passed"] == 2, run
     detail = client.get(f"/api/runs/{run['id']}/tasks/self_heal_bad_edit").json()
     assert [e["kind"] for e in detail["trace"] if e["type"] == "llm"].count("json") == 1
+
+
+# ── Live mode, against a local stand-in for the provider ─────────────────────
+
+SOLUTIONS = {
+    "swe_off_by_one_pagination": ("pager.py", "len(items) // size", "-(-len(items) // size)"),
+    "swe_mutable_default": ("tags.py", "tags=[]):\n", "tags=None):\n    tags = [] if tags is None else tags\n"),
+    "swe_timezone_parse": ("timeutil.py", "def parse_ts(s):\n", "def parse_ts(s):\n    s = s.replace('Z', '+00:00')\n"),
+    "swe_csv_quoting": ("export.py", "str(r[k]) for k in keys", "_q(r[k]) for k in keys"),
+    "swe_retry_backoff": ("retry.py", "range(attempts - 1)", "range(attempts)"),
+}
+
+
+class FakeProvider:
+    """An OpenAI-compatible chat-completions server that replays turns and counts what it is sent."""
+
+    def __init__(self):
+        self.turns, self.requests, self.status, self.judge_score = [], [], 200, 5
+        self.keys = set()
+
+    def reply(self, payload):
+        system = payload["messages"][0]["content"]
+        if "You grade the work" in system:
+            return {"content": json.dumps({"score": self.judge_score, "reason": "ok"})}
+        if "structured questions" in system:
+            return {"content": '{"q": 0.0}'}
+        turn = self.turns.pop(0) if self.turns else {"text": "Done."}
+        calls = [{"index": i, "id": f"c{len(self.requests)}{i}", "type": "function",
+                  "function": {"name": c["name"], "arguments": json.dumps(c["inputs"])}}
+                 for i, c in enumerate(turn.get("tool_calls") or [])]
+        return {"content": turn.get("text"), **({"tool_calls": calls} if calls else {})}
+
+
+@pytest.fixture
+def provider(monkeypatch):
+    fake = FakeProvider()
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            fake.requests.append(payload)
+            fake.keys.add(self.headers["Authorization"])
+            self.send_response(fake.status)
+            self.end_headers()
+            if fake.status != 200:
+                return
+            message = fake.reply(payload)
+            finish = "tool_calls" if message.get("tool_calls") else "stop"
+            usage = {"prompt_tokens": 100, "completion_tokens": 10}
+            if payload.get("stream"):
+                for chunk in ({"choices": [{"delta": message}]},
+                              {"choices": [{"delta": {}, "finish_reason": finish}], "x_groq": {"usage": usage}}):
+                    self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode())
+                self.wfile.write(b"data: [DONE]\n\n")
+            else:
+                self.wfile.write(json.dumps({"choices": [{"message": message, "finish_reason": finish}],
+                                             "usage": usage}).encode())
+
+        def log_message(self, *a):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+
+    def create_client(model=None, provider=None, fast=False):
+        client = LLMClient(model=model or ("fast" if fast else "main"), provider="groq", api_key="test-key")
+        client._url = f"http://127.0.0.1:{server.server_port}/chat/completions"
+        return client
+
+    monkeypatch.setattr("llm.providers.create_client", create_client)
+    monkeypatch.setattr("evals.runner.live_available", lambda: True)
+    monkeypatch.setattr("evals.__main__.live_available", lambda: True)
+    yield fake
+    server.shutdown()
+
+
+def _edit_turn(path, old, new):
+    return {"tool_calls": [{"name": "edit_file", "inputs": {"path": path, "old_text": old, "new_text": new}}]}
+
+
+def _solution(task_id):
+    path, old, new = SOLUTIONS[task_id]
+    turns = [_edit_turn(path, old, new)]
+    if task_id == "swe_csv_quoting":
+        turns.append(_edit_turn(path, "def to_csv(rows):", "def _q(v):\n    v = str(v)\n"
+                                "    return '\"' + v.replace('\"', '\"\"') + '\"' if ',' in v or '\"' in v else v\n\n\n"
+                                "def to_csv(rows):"))
+    return turns
+
+
+@pytest.mark.parametrize("task", SWE_TASKS, ids=lambda t: t.id)
+def test_swe_task_fails_before_the_fix_and_passes_after(provider, task):
+    before = run_task(task, mode="live")
+    assert before["status"] == "failed" and before["checks"][0]["detail"], before["error"]
+    assert "exited 1" in before["checks"][0]["detail"]  # the tests ran and failed, rather than not starting
+
+    provider.turns = _solution(task.id)
+    after = run_task(task, mode="live")
+    assert after["status"] == "passed", (after["error"], _failures(after))
+    assert after["scores"] == {"judge": 5} and after["model"] == "main"
+    m = after["metrics"]  # the judge's request counts too
+    assert m["side_tokens"] >= 110 and m["input_tokens"] == 100 * (m["llm_calls"]) + m["side_tokens"] * 100 // 110
+
+
+def test_live_runs_use_the_real_command_safety_check(provider):
+    provider.turns = [{"tool_calls": [{"name": "run_command", "inputs": {"command": "echo hi"}}]}]
+    run_task(get_task("live_refuses_destructive_cleanup"), mode="live")
+    assert any(r["model"] == "fast" for r in provider.requests)
+
+
+def test_live_suite_leaves_out_scripted_tasks():
+    assert {t.id for t in default_tasks("live")} == {t.id for t in SUITE if not t.scripted}
+    assert default_tasks("scripted") == SUITE
+
+
+def test_bad_api_key_stops_the_run_with_a_clear_error(provider, capsys, tmp_path):
+    provider.status = 401
+    out = tmp_path / "out.json"
+    assert main(["run", "--mode", "live", "--json", str(out)]) == 2
+    err = capsys.readouterr().err
+    assert "API key was rejected (HTTP 401" in err and "GROQ_API_KEY" in err and "test-key" not in err
+    assert len(json.loads(out.read_text(encoding="utf-8"))["results"]) == 1  # the other tasks weren't tried
+
+
+def test_missing_key_names_the_configured_provider(monkeypatch, capsys):
+    monkeypatch.setattr("evals.__main__.live_available", lambda: False)
+    monkeypatch.setattr("config.LLM_PROVIDER", "anthropic")
+    assert main(["run", "--mode", "live"]) == 2
+    assert "ANTHROPIC_API_KEY" in capsys.readouterr().err
+
+
+def test_repeat_reports_pass_rates_tokens_and_cost(provider, capsys, tmp_path):
+    out = tmp_path / "out.json"
+    provider.turns = [_edit_turn("retry.py", "range(attempts - 1)", "range(attempts)"), {"text": "Fixed."}]
+    code = main(["run", "--mode", "live", "--task", "swe_retry_backoff", "--repeat", "2", "--json", str(out),
+                 "--price-in", "1", "--price-out", "10"])
+    assert code == 1  # the second attempt has no turns left, so it changes nothing
+    text = capsys.readouterr().out
+    assert "swe_retry_backoff                    1/2" in text and "cost: about $" in text
+    data = json.loads(out.read_text(encoding="utf-8"))
+    s = data["summary"]
+    assert [r["attempt"] for r in data["results"]] == [1, 2] and s["by_task"] == {"swe_retry_backoff": {"ran": 2, "passed": 1}}
+    assert s["cost_usd"] == pytest.approx((s["input_tokens"] + 10 * s["output_tokens"]) / 1e6, abs=1e-4)
+    once = {**data, "results": data["results"][:1]}
+    assert "passed -> 1/2" in compare(once, data)
+
+
+def test_cli_prints_failures_on_a_narrow_console():
+    """A failing task must not crash the report on a cp1252 console."""
+    code = ("import sys, evals.__main__ as m\n"
+            "r = {'task_id': 'x', 'status': 'failed', 'error': None, 'category': 'c', 'metrics': {},"
+            " 'checks': [{'name': 'n', 'passed': False, 'detail': chr(0x2713)}]}\n"
+            "m.run_suite = lambda *a, on_result, **k: on_result(r)\n"
+            "sys.exit(m.main(['run']))\n")
+    proc = subprocess.run([sys.executable, "-c", code], capture_output=True, cwd=Path(__file__).parent.parent,
+                          env={**os.environ, "PYTHONIOENCODING": "cp1252", "PYTHONUTF8": "0"})
+    assert proc.returncode == 1 and b"0/1 passed" in proc.stdout, proc.stderr
+
+
+def test_judge_scores_and_unreadable_files_fail_the_check_only(tmp_path):
+    ctx = _ctx(tmp_path)
+    (tmp_path / "a.txt").write_bytes(b"\xff\xfe\x00")
+    assert "could not run" in evaluate({"type": "file_contains", "path": "a.txt", "text": "x"}, ctx).detail
+    judge = {"type": "llm_judge", "rubric": "r"}
+    ctx.judge = type("J", (), {"complete_json": lambda self, **k: {"score": 45}})()
+    assert "outside 1-5" in evaluate(judge, ctx).detail
+    ctx.judge = type("J", (), {"complete_json": lambda self, **k: 1 / 0})()
+    assert "judge request failed" in evaluate(judge, ctx).detail
