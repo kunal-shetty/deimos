@@ -1,3 +1,5 @@
+import os
+import stat
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from typing import Any, Literal
@@ -34,6 +36,15 @@ def main_newline(text: str) -> str:
     """The line ending most of the text uses."""
     crlf = text.count("\r\n")
     return "\r\n" if crlf and crlf * 2 >= text.count("\n") else "\n"
+
+
+def is_dir_link(path: str) -> bool:
+    """A symlink or a Windows junction. Python 3.11 has no isjunction, and its os.walk follows junctions."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    return stat.S_ISLNK(st.st_mode) or getattr(st, "st_reparse_tag", 0) == 0xA0000003  # IO_REPARSE_TAG_MOUNT_POINT
 
 
 class BaseTool(ABC):
