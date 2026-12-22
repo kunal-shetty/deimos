@@ -6,7 +6,7 @@ import subprocess
 import sys
 
 from commands.base import Command, AppState
-from agent.core import Agent
+from agent.core import Agent, _display_path
 from llm.costs import METER
 from memory.manager import MemoryManager
 from memory.conversation import ConversationStore
@@ -349,11 +349,10 @@ class UndoCommand(Command):
         if result is None:
             state.ui.info("Nothing to undo: no file changes have been checkpointed in this project.")
             return
-        cwd = os.getcwd()
         for path in result.restored:
-            state.ui.success(f"Restored {os.path.relpath(path, cwd)}")
+            state.ui.success(f"Restored {_display_path(path)}")
         for path in result.deleted:
-            state.ui.success(f"Deleted {os.path.relpath(path, cwd)} (created by the agent)")
+            state.ui.success(f"Deleted {_display_path(path)} (created by the agent)")
         for path in result.failed:
             state.ui.error(f"Could not restore {path}")
         state.ui.info(f"Undid: {result.checkpoint.label}")
