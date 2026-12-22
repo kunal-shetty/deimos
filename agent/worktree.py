@@ -18,7 +18,7 @@ import shutil
 import subprocess
 import tempfile
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 # Tools that act on the process-wide cwd or the real repo and can't be redirected
 WORKTREE_UNSAFE_TOOLS = {"git_status", "git_add", "git_commit", "git_push", "git_branch", "github_pr",
@@ -26,6 +26,8 @@ WORKTREE_UNSAFE_TOOLS = {"git_status", "git_add", "git_commit", "git_push", "git
 _PATH_KEYS = ("path", "output_path")
 _DEFAULT_PATH_TOOLS = {"search_codebase", "list_directory", "find_symbol", "list_symbols", "find_references"}
 _CWD_TOOLS = {"run_command", "sandbox_run"}
+# Never part of a worker's changes: Deimos' own state and compiled Python, which differ in every checkout
+_NOT_WORK = (":(exclude).deimos", ":(exclude,glob)**/__pycache__/**")
 
 
 class WorktreeError(Exception):
@@ -74,6 +76,8 @@ class Worktree:
     main_root: str
     path: str
     base: str
+    touched: set[str] = field(default_factory=set)  # files the worker's edit tools wrote (absolute)
+    tree: str | None = None                         # the worker's result, once sealed
 
     @classmethod
     def create(cls, main_root: str, label: str, base: str | None = None) -> "Worktree":
@@ -82,21 +86,41 @@ class Worktree:
         parent = os.path.join(tempfile.gettempdir(), "deimos-worktrees")
         os.makedirs(parent, exist_ok=True)
         path = os.path.join(parent, f"{os.path.basename(main_root)}-{safe}-{uuid.uuid4().hex[:6]}")
-        _git(main_root, "worktree", "add", "--detach", "--quiet", path, base)
-        return cls(main_root, os.path.abspath(path), base)
+        wt = cls(main_root, os.path.abspath(path), base)
+        try:
+            _git(main_root, "worktree", "add", "--detach", "--quiet", path, base)
+        except BaseException:
+            wt.remove()
+            raise
+        return wt
+
+    def _result_tree(self) -> str:
+        """The worker's files as a git tree. Files it wrote on purpose count even when gitignored."""
+        if self.tree:
+            return self.tree
+        _git(self.path, "add", "-A", "--", ".", *_NOT_WORK)
+        written = [p for p in sorted(self.touched) if os.path.isfile(p)]
+        if written:
+            _git(self.path, "add", "-f", "--", *written)
+        return _git(self.path, "write-tree").strip()
+
+    def seal(self):
+        """Fix the result as it is now, so what checks write here afterwards isn't merged."""
+        self.tree = self._result_tree()
 
     def diff(self) -> bytes:
         """Everything the worker changed, as a binary-safe patch against the base (raw bytes: CRLFs matter)."""
-        _git(self.path, "add", "-A", "--", ".")
-        proc = subprocess.run(["git", "-c", "core.autocrlf=false", "diff", "--cached", "--binary", "--no-color",
-                               self.base], cwd=self.path, capture_output=True, timeout=180)
+        proc = subprocess.run(["git", "-c", "core.autocrlf=false", "diff", "--binary", "--no-color", "--no-ext-diff",
+                               "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/", self.base, self._result_tree()],
+                              cwd=self.path, capture_output=True, timeout=180)
         if proc.returncode != 0:
             raise WorktreeError(f"git diff failed: {proc.stderr.decode(errors='replace').strip()[-400:]}")
         return proc.stdout
 
     def changed_files(self) -> list[str]:
-        _git(self.path, "add", "-A", "--", ".")
-        return [l for l in _git(self.path, "diff", "--cached", "--name-only", self.base).splitlines() if l]
+        # -z: names come back as they are, not quoted and escaped
+        out = _git(self.path, "diff", "--name-only", "--no-renames", "-z", self.base, self._result_tree())
+        return [name for name in out.split("\0") if name]
 
     def apply_to_main(self) -> tuple[bool, str]:
         patch = self.diff()
@@ -126,7 +150,9 @@ class Worktree:
 
     def map_path(self, p: str) -> str:
         if not os.path.isabs(p):
-            return os.path.join(self.path, p)
+            if os.path.normpath(p).split(os.sep)[0] != "..":
+                return os.path.join(self.path, p)
+            p = os.path.join(self.main_root, p)  # "../x" means next to the project, not next to the worktree
         try:
             rel = os.path.relpath(os.path.abspath(p), self.main_root)
         except ValueError:
