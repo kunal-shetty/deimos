@@ -19,6 +19,7 @@ DEFAULTS = {
     "models": {"fast": None},       # None -> LLM_MODEL_FAST from .env
     "jev": {"enabled": True},       # needs TYPESAFE_API_KEY; falls back to Groq
     "tool_output_limit": 8000,      # characters kept inline per tool result
+    "command_timeout": 60,          # seconds for run_command, which also runs the verify checks (max 1800)
     "hooks": {"pre_tool": [], "post_tool": [], "post_edit": [], "on_stop": []},
     "verify": {"enabled": True, "commands": [], "max_attempts": 2, "rollback_on_fail": True,
                "lint": True, "test_quality": True},
