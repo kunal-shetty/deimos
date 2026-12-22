@@ -640,3 +640,21 @@ def test_list_symbols_of_a_file_on_another_drive(other_drive):
     from tools.code_index import ListSymbolsTool
     (other_drive / "m.py").write_text("def far_away():\n    pass\n", encoding="utf-8")
     assert "far_away" in ListSymbolsTool().run(str(other_drive / "m.py"))
+
+
+def test_nothing_that_walks_the_project_follows_links_out_of_it(tmp_path, monkeypatch):
+    from sandbox.backends import _walk
+    from tools.code_index import get_index
+    outside, project = tmp_path / "outside", tmp_path / "project"
+    outside.mkdir()
+    project.mkdir()
+    (outside / "private.py").write_text("def private_thing():\n    pass\n", encoding="utf-8")
+    (project / "own.py").write_text("def own_thing():\n    pass\n", encoding="utf-8")
+    _link_dir(project / "link", outside)
+    monkeypatch.chdir(project)
+    monkeypatch.setattr(search, "_RG_PATH", None)
+    found = search.SearchCodebaseTool().run("_thing", str(project))
+    assert "own_thing" in found and "private_thing" not in found
+    assert [s.name for s in get_index(str(project)).find("own_thing")] == ["own_thing"]
+    assert get_index(str(project)).find("private_thing") == []
+    assert [p.name for p in _walk(str(project))] == ["own.py"]  # what goes into a cloud sandbox
