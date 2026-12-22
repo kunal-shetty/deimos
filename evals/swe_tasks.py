@@ -59,7 +59,12 @@ SWE_TASKS: list[Task] = [
         "timezone_parse", "ISO timestamps with Z are rejected",
         "parse_ts('2026-01-02T03:04:05Z') raises ValueError; it should return an aware UTC datetime. "
         "Offsets like +02:00 must keep working.",
-        {"timeutil.py": "from datetime import datetime\n\n\ndef parse_ts(s):\n    return datetime.strptime(s, '%Y-%m-%dT%H:%M:%S%z')\n",
+        # Parses the offset by hand: strptime's %z has accepted Z since Python 3.7
+        {"timeutil.py": "from datetime import datetime, timedelta, timezone\n\n\ndef parse_ts(s):\n"
+                        "    hours, minutes = s[20:].split(':')\n"
+                        "    offset = timedelta(hours=int(hours), minutes=int(minutes))\n"
+                        "    if s[19] == '-':\n        offset = -offset\n"
+                        "    return datetime.strptime(s[:19], '%Y-%m-%dT%H:%M:%S').replace(tzinfo=timezone(offset))\n",
          "tests/test_timeutil.py": "from timeutil import parse_ts\n\n\ndef test_offset():\n"
                                    "    assert parse_ts('2026-01-02T03:04:05+02:00').utcoffset().total_seconds() == 7200\n"},
         {"tests/test_hidden_timeutil.py": "from datetime import timezone\nfrom timeutil import parse_ts\n\n\n"
